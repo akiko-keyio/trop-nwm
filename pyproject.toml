@@ -8,7 +8,6 @@ authors = [
 ]
 requires-python = "==3.10.*"
 dependencies = [
-    "joblib>=1.0.0",
     "netcdf4>=1.6.0",
     "numpy>=1.22.0",
     "rich>=10.0.0",

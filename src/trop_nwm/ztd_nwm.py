@@ -7,15 +7,11 @@ from typing import Literal, Tuple
 import numpy as np
 import pandas as pd
 import xarray as xr
-from joblib import Parallel, delayed
 from scipy.integrate import cumulative_simpson
-from scipy.interpolate import (
-    RegularGridInterpolator,
-    interp1d,
-)
+from scipy.interpolate import RegularGridInterpolator
 
 from trop_nwm.geoid import GeoidHeight
-from trop_nwm.log_utils import logger, track_step, joblib_rich_progress
+from trop_nwm.log_utils import logger, set_progress_mode, track_step
 
 
 # ============================================================================
@@ -56,9 +52,12 @@ _GRIB_LEVEL_TYPES = (
     "atmosphereSingleLayer",
 )
 
-# Automatic options
+# Humidity correction between pressure levels
+_LEVEL_SPACING = 0.05  # maximum spacing in ln(p) of the inserted levels, about 400 m
 _COARSE_STEP = 75.0  # hPa, larger steps below the 100 hPa level only cause a hint to provide tcwv
-_AUTO_RESAMPLE_P = 0.05  # maximum spacing in ln(p) of the inserted levels
+
+# Vertical coordinates and the corresponding dimension of the dataset
+_VERTICAL_DIMENSIONS = {"pressure": "pressure_level", "height": "h"}
 
 
 # ============================================================================
@@ -324,20 +323,17 @@ class ZTDNWMGenerator:
         self,
         nwm_path: str | Path,
         location: pd.DataFrame | xr.Dataset | None = None,
-        egm_type: str = "egm96-5",
-        vertical_level: str = "pressure_level",
-        n_jobs: int = -1,
-        batch_size: int = 100_000,
-        horizontal_interpolation_method: str = "linear",
-        resample_h: tuple = (None, None, 50),
-        interp_to_site=True,
-        refractive_index_constants: tuple[float, float, float] | str = _APARICIO2026,
-        progress_mode: str = "rich",
-        time_batch_size: int | None = None,
-        resample_p: float | Literal["auto"] | None = "auto",
-        integration_method: Literal["auto", "simpson", "pressure"] = "auto",
+        *,
         surface_path: str | Path | None = None,
-        constrain_tcwv: bool | Literal["auto"] = "auto",
+        vertical_coordinate: Literal["pressure", "height"] = "pressure",
+        resample_h: tuple = (None, None, 50),
+        correct_humidity: bool = True,
+        horizontal_interpolation_method: str = "linear",
+        refractive_index_constants: tuple[float, float, float] | str = _APARICIO2026,
+        egm_type: str = "egm96-5",
+        interp_to_site: bool = True,
+        time_batch_size: int | None = None,
+        progress_mode: str = "rich",
     ):
         """Initialize the ZTD generator.
 
@@ -348,101 +344,64 @@ class ZTDNWMGenerator:
             (temperature, geopotential, specific humidity).
         location : pd.DataFrame or xr.Dataset, optional
             DataFrame or Dataset containing station coordinates with variables 'lat', 'lon', 'alt',
-            and 'site'. If None, computes ZTD on the original NWM grid.
-        egm_type : str, default "egm96-5"
-            Geoid model for orthometric to ellipsoidal height conversion.
-            Options: "egm96-5", "egm2008-1".
-        vertical_level : str, default "pressure_level"
-            Vertical coordinate type. Use "pressure_level" for pressure-level data
-            or "h" for height-resampled data.
-        n_jobs : int, default -1
-            Number of parallel jobs for heavy computations. -1 uses all CPUs.
-        batch_size : int, default 100_000
-            Threshold for switching between vectorized and parallel processing.
-            Tasks with fewer elements use vectorized operations.
+            and 'site'. If None, computes ZTD profiles on the original NWM grid.
+        surface_path : str or Path, optional
+            Path to a file with surface pressure (sp, Pa) and total column water vapor
+            (tcwv, kg/m²) on the same grid. Not needed if nwm_path already contains both variables.
+        vertical_coordinate : str, default "pressure"
+            "pressure" integrates over pressure on the pressure levels. "height" resamples the
+            meteorological parameters to equally spaced ellipsoidal heights and integrates over
+            height; use it for data with missing values below the surface.
+        resample_h : tuple, default (None, None, 50)
+            Heights (h_min, h_max, interval) in meters for vertical_coordinate="height".
+            None values are auto-determined from data.
+        correct_humidity : bool, default True
+            Correct the humidity between the pressure levels with sp and tcwv. No correction
+            is made if the data do not contain both variables.
         horizontal_interpolation_method : str, default "linear"
             Interpolation method for horizontal fields passed to scipy.interpolate.RegularGridInterpolator.
             e.g. "linear", "nearest", "slinear", "cubic", "quintic", "pchip".
-        resample_h : tuple, default (None, None, 50)
-            Height resampling parameters (h_min, h_max, interval) in meters.
-            None values are auto-determined from data.
-        interp_to_site : bool, default True
-            If True, interpolate ZTD to exact station altitudes.
-            If False, return ZTD on the vertical grid.
         refractive_index_constants : tuple or str, default "aparicio2026"
             Refractivity formula: "aparicio2026" (density formulation of Aparicio, 2026),
             "rueger2002" (Rüeger, 2002, corrected for the compressibility of dry air),
             or custom constants (k1, k2, k3).
-        progress_mode : str, default "rich"
-            Progress display mode. Options: "rich" (fancy progress bars) or "simple" (logger.info).
-            Use "simple" to avoid conflicts with other frameworks that use rich.
+        egm_type : str, default "egm96-5"
+            Geoid model for orthometric to ellipsoidal height conversion.
+            Options: "egm96-5", "egm2008-1".
+        interp_to_site : bool, default True
+            If True, interpolate ZTD to exact station altitudes.
+            If False, return ZTD on the vertical grid.
         time_batch_size : int or None, default None
-            If None, all time steps are processed at once (original behavior).
+            If None, all time steps are processed at once.
             If set to a positive integer (e.g. 24), the time dimension is split into
             batches of this size, each batch runs the full pipeline independently,
             and results are concatenated. This dramatically reduces peak memory for
             large grids (e.g. ~30x reduction with batch size 24 on 744 time steps).
-        resample_p : float, "auto" or None, default "auto"
-            Maximum spacing in ln(p) after inserting levels between the original pressure levels.
-            None uses the original levels. "auto" inserts levels only if tcwv is used.
-            Only applies to vertical_level="pressure_level".
-        integration_method : str, default "auto"
-            "simpson" integrates refractivity over height with Simpson's rule.
-            "pressure" integrates over pressure, with the wet part exponential between levels.
-            "auto" uses "pressure" for vertical_level="pressure_level" and "simpson" for "h".
-        surface_path : str or Path, optional
-            Path to a file with surface pressure (sp, Pa) and total column water vapor
-            (tcwv, kg/m²) on the same grid. Not needed if nwm_path already contains both variables.
-        constrain_tcwv : bool or "auto", default "auto"
-            If True, adjust humidity between the original levels so that the column matches tcwv.
-            "auto" does so if sp and tcwv are available.
+        progress_mode : str, default "rich"
+            Progress display mode. Options: "rich" (fancy progress bars) or "simple" (logger.info).
+            Use "simple" to avoid conflicts with other frameworks that use rich.
         """
-        if vertical_level not in ("pressure_level", "h"):
-            raise ValueError("vertical_level must be either 'pressure_level' or 'h'")
-        if integration_method not in ("auto", "simpson", "pressure"):
-            raise ValueError("integration_method must be 'auto', 'simpson' or 'pressure'")
-        if resample_p not in ("auto", None) and not (
-            isinstance(resample_p, (int, float)) and resample_p > 0
-        ):
-            raise ValueError("resample_p must be 'auto', None or a positive number")
-        if constrain_tcwv not in ("auto", True, False):
-            raise ValueError("constrain_tcwv must be 'auto', True or False")
-        if vertical_level == "h" and (
-            integration_method == "pressure"
-            or resample_p not in ("auto", None)
-            or constrain_tcwv is True
-        ):
-            raise ValueError(
-                "integration_method='pressure', resample_p and constrain_tcwv "
-                "require vertical_level='pressure_level'"
-            )
-        if constrain_tcwv is True and resample_p is None:
-            raise ValueError("constrain_tcwv=True requires resample_p")
+        if vertical_coordinate not in _VERTICAL_DIMENSIONS:
+            raise ValueError("vertical_coordinate must be 'pressure' or 'height'")
+        if not isinstance(correct_humidity, bool):
+            raise ValueError("correct_humidity must be True or False")
+        if len(resample_h) != 3 or not resample_h[2] or resample_h[2] <= 0:
+            raise ValueError("resample_h must be (h_min, h_max, interval) with interval > 0")
 
-        # Set progress mode
-        from trop_nwm.log_utils import set_progress_mode
         set_progress_mode(progress_mode)
-        
+
         self.nwm_path = Path(nwm_path)
         self.location = location.copy() if location is not None else None
-        self.egm_type = egm_type
-        self.vertical_dimension = vertical_level
-        self.n_jobs = n_jobs
-        self.batch_size = batch_size
-        self.horizontal_interpolation_method = horizontal_interpolation_method
-        self.resample_h = resample_h
-        self.interp_to_site = interp_to_site
-        self.refractive_index_constants = refractive_index_constants
-        self.time_batch_size = time_batch_size
-        self.resample_p = resample_p
-        self.integration_method = integration_method
         self.surface_path = Path(surface_path) if surface_path is not None else None
-        self.constrain_tcwv = constrain_tcwv
-
-        # Options in effect, resolved from the dataset by _resolve_auto_options
-        self._resample_p: float | None = None
-        self._integration_method = "simpson"
-        self._constrain_tcwv = False
+        self.vertical_coordinate = vertical_coordinate
+        self.vertical_dimension = _VERTICAL_DIMENSIONS[vertical_coordinate]
+        self.resample_h = resample_h
+        self.correct_humidity = correct_humidity
+        self.horizontal_interpolation_method = horizontal_interpolation_method
+        self.refractive_index_constants = refractive_index_constants
+        self.egm_type = egm_type
+        self.interp_to_site = interp_to_site and location is not None
+        self.time_batch_size = time_batch_size
 
         self.ds: xr.Dataset | None = None
         self.top_level: xr.Dataset | None = None
@@ -475,7 +434,7 @@ class ZTDNWMGenerator:
             self.ds["p"] = self.ds.pressure_level
         if self.surface_path is not None:
             self._read_surface_file()
-        self._resolve_auto_options()
+        self._check_surface_variables()
 
     @staticmethod
     def _load_file(path: Path) -> xr.Dataset:
@@ -580,48 +539,23 @@ class ZTDNWMGenerator:
         for var in ("sp", "tcwv"):
             self.ds[var] = (dims, surface[var].transpose(*dims).values)
 
-    def _resolve_auto_options(self) -> None:
-        """Resolve "auto" options from the vertical levels and variables of the dataset."""
-        if self.vertical_dimension != "pressure_level":
-            self._resample_p = None
-            self._integration_method = "simpson"
-            self._constrain_tcwv = False
+    def _check_surface_variables(self) -> None:
+        """Check the variables needed for the humidity correction."""
+        if not self.correct_humidity:
             return
 
-        p = np.sort(self.ds.pressure_level.values.astype(float))
-        steps = np.diff(p[p >= 100.0])
-        coarse = steps.size > 0 and steps.max() > _COARSE_STEP
-        has_column = "sp" in self.ds and "tcwv" in self.ds
-
-        if self.constrain_tcwv == "auto":
-            self._constrain_tcwv = has_column and self.resample_p is not None
-        else:
-            self._constrain_tcwv = self.constrain_tcwv
-        if self._constrain_tcwv and not has_column:
-            raise ValueError("constrain_tcwv=True requires variables 'sp' and 'tcwv'")
-        if self._constrain_tcwv:
+        if "sp" in self.ds and "tcwv" in self.ds:
             sp_max, tcwv_max = float(self.ds.sp.max()), float(self.ds.tcwv.max())
             if not 3e4 < sp_max < 1.2e5 or not 0 < tcwv_max < 150:
                 raise ValueError(
                     "sp must be in Pa and tcwv in kg/m², "
                     f"got maximum values {sp_max:g} and {tcwv_max:g}"
                 )
+            return
 
-        if self.resample_p == "auto":
-            self._resample_p = _AUTO_RESAMPLE_P if self._constrain_tcwv else None
-        else:
-            self._resample_p = self.resample_p
-
-        if self.integration_method == "auto":
-            self._integration_method = "pressure"
-        else:
-            self._integration_method = self.integration_method
-
-        logger.info(
-            f"{len(p)} pressure levels: integration_method='{self._integration_method}', "
-            f"constrain_tcwv={self._constrain_tcwv}, resample_p={self._resample_p}"
-        )
-        if coarse and not has_column and self.constrain_tcwv == "auto":
+        p = np.sort(self.ds.pressure_level.values.astype(float))
+        steps = np.diff(p[p >= 100.0])
+        if steps.size > 0 and steps.max() > _COARSE_STEP:
             logger.warning(
                 f"Only {len(p)} pressure levels: provide sp and tcwv (surface_path) "
                 "to account for the humidity between levels"
@@ -638,17 +572,18 @@ class ZTDNWMGenerator:
             self.ds["site"] = self.ds.site_index
             return
 
-        ds, loc = self.ds, self.location
+        ds, loc = self.ds.sortby("lon"), self.location
         lat_grid = ds.lat.values
         lon_grid = ds.lon.values
         pts_lat = loc["lat"].values
-        pts_lon_orig = loc["lon"].values
+        # Longitude in the range that starts at the western edge of the grid
+        pts_lon = lon_grid[0] + (loc["lon"].values - lon_grid[0]) % 360
 
-        # Convert location longitude to match data range [0, 360) if needed
-        if lon_grid.max() > 180:
-            pts_lon = pts_lon_orig % 360
-        else:
-            pts_lon = pts_lon_orig
+        # Global grid: repeat the first meridian after the last one
+        gap = lon_grid[0] + 360 - lon_grid[-1]
+        is_global = 0 < gap <= 1.5 * np.diff(lon_grid).max()
+        if is_global:
+            lon_grid = np.append(lon_grid, lon_grid[0] + 360)
 
         query_pts = np.column_stack((pts_lat, pts_lon))
 
@@ -667,9 +602,10 @@ class ZTDNWMGenerator:
                     (lat_ax, lon_ax) + tuple(other_axes),
                     (0, 1) + tuple(2 + np.arange(len(other_axes))),
                 )
+                if is_global:
+                    arr2 = np.concatenate([arr2, arr2[:, :1]], axis=1)
                 other_shape = arr2.shape[2:]
 
-                # Main interpolation on the grid
                 interp = RegularGridInterpolator(
                     (lat_grid, lon_grid),
                     arr2,
@@ -678,22 +614,6 @@ class ZTDNWMGenerator:
                     fill_value=np.nan,
                 )
                 res = interp(query_pts)
-
-                # Patch boundary values (e.g. crossing 360/0 degree line)
-                # If points are outside the grid longitude range, interpolate using wrap-around
-                gap_mask = pts_lon > lon_grid[-1]
-                if np.any(gap_mask):
-                    b_lons = np.array([lon_grid[-1], lon_grid[0] + 360])
-                    b_data = np.stack([arr2[:, -1, ...], arr2[:, 0, ...]], axis=1)
-
-                    b_interp = RegularGridInterpolator(
-                        (lat_grid, b_lons),
-                        b_data,
-                        method="linear",
-                        bounds_error=False,
-                        fill_value=np.nan,
-                    )
-                    res[gap_mask] = b_interp(query_pts[gap_mask])
 
                 if res.ndim > 1:
                     res2 = res.reshape(len(pts_lat), *other_shape)
@@ -712,7 +632,7 @@ class ZTDNWMGenerator:
 
         ds2 = xr.Dataset(new_vars)
         ds2["lat"] = ("site_index", pts_lat)
-        ds2["lon"] = ("site_index", pts_lon_orig)
+        ds2["lon"] = ("site_index", loc["lon"].values)
         ds2["alt"] = ("site_index", loc["alt"].values)
         ds2["site"] = ("site_index", loc["site"].values)
         ds2.coords["alt"] = ds2.alt
@@ -752,14 +672,14 @@ class ZTDNWMGenerator:
         """Compute water vapor pressure (e) from specific humidity (q) and pressure (p)."""
         self.ds["e"] = specific_humidity_to_vapor_pressure(self.ds.q, self.ds.p)
 
-    @track_step("6/10: Resample pressure levels")
-    def resample_to_pressure(self) -> None:
-        """Insert levels between the original pressure levels.
+    @track_step("6/10: Correct humidity between levels")
+    def correct_humidity_between_levels(self) -> None:
+        """Insert levels between the pressure levels and match total column water vapor.
 
         T and ln(q) are linear in ln(p). Heights of the inserted levels follow the
         hydrostatic equation, scaled to the original layer thickness, so all values
-        at the original levels are kept. If total column water vapor is used,
-        humidity between the original levels is adjusted to match it.
+        at the original levels are kept. Humidity at the inserted levels is adjusted
+        so that the column equals tcwv.
         """
         dims = ("number", "time", "site_index", "pressure_level")
         ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
@@ -769,7 +689,7 @@ class ZTDNWMGenerator:
 
         # Node positions: layer index k and fraction w within the layer, in ln(p)
         x_src = np.log(p_src)
-        n_sub = np.ceil(np.diff(x_src) / self._resample_p - 1e-9).astype(int)
+        n_sub = np.ceil(np.diff(x_src) / _LEVEL_SPACING - 1e-9).astype(int)
         k = np.append(np.repeat(np.arange(len(n_sub)), n_sub), len(n_sub) - 1)
         w = np.append(np.concatenate([np.arange(n) / n for n in n_sub]), 1.0)
         x = x_src[k] + w * (x_src[k + 1] - x_src[k])
@@ -780,16 +700,15 @@ class ZTDNWMGenerator:
         q = np.exp(log_q[..., k] * (1 - w) + log_q[..., k + 1] * w)
 
         node = np.append(0, np.cumsum(n_sub))  # position of the original levels
-        if self._constrain_tcwv:
-            sp, tcwv = (ds[v].transpose(*dims[:-1]).values for v in ("sp", "tcwv"))
-            q, residual = self._match_column_water_vapor(p, t, q, node, sp / 100.0, tcwv)
-            # Tolerance in kg/m², only used for the warning
-            unmatched = np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv)
-            if unmatched > 0.01:
-                logger.warning(
-                    f"tcwv cannot be matched for {unmatched:.0%} of the profiles, "
-                    "check that sp and tcwv belong to the same product, time and grid"
-                )
+        sp, tcwv = (ds[v].transpose(*dims[:-1]).values for v in ("sp", "tcwv"))
+        q, residual = self._match_column_water_vapor(p, t, q, node, sp / 100.0, tcwv)
+        # Tolerance in kg/m², only used for the warning
+        unmatched = np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv)
+        if unmatched > 0.01:
+            logger.warning(
+                f"tcwv cannot be matched for {unmatched:.0%} of the profiles, "
+                "check that sp and tcwv belong to the same product, time and grid"
+            )
 
         # Hydrostatic thickness, integrated downward from the top level
         tv = t * (1 + (_RV / _RD - 1) * q)
@@ -879,170 +798,49 @@ class ZTDNWMGenerator:
             q_new, residual = adjusted(lam)
         return q_new, residual
 
+    @track_step("6/10: Resample to ellipsoidal heights")
     def resample_to_ellipsoidal(self) -> None:
-        if self.vertical_dimension == "pressure_level":
-            return
+        """Resample T, p and e to equally spaced ellipsoidal heights.
 
-        ds, loc = self.ds, self.location
-        h_min_cfg, h_max_cfg, interval_cfg = self.resample_h
+        T is linear, p and e are exponential in height. Values below the lowest level
+        are extrapolated with extrapolate_met_parameters.
+        """
+        ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
+        ds = ds.sortby("pressure_level", ascending=False)  # ascending height
+        dims = ("number", "time", "site_index", "pressure_level")
+        h_src, t_src, e_src = (ds[v].transpose(*dims).values for v in ("h", "t", "e"))
+        p_src = ds.pressure_level.values.astype(float)
 
-        if h_min_cfg is None:
-            h_min = float(self.ds.alt.min())
-        elif isinstance(h_min_cfg, (int, float)):
-            h_min = h_min_cfg
-        else:
-            raise ValueError("resample_h_min (resample_h[0]) must be float or None")
+        h_min, h_max, interval = self.resample_h
+        if h_min is None:
+            h_min = float(ds.alt.min()) if "alt" in ds else float(np.nanmin(h_src))
+        if h_max is None:
+            h_max = float(np.nanmin(h_src[..., -1]))
+        h_new = np.arange(h_min, h_max, interval)
 
-        if h_max_cfg is None:
-            h_max = float(
-                ds.sel(
-                    pressure_level=(ds.pressure_level[ds.pressure_level > 0]).min()
-                ).h.min()
+        t_new, p_new, e_new = (np.full(h_src.shape[:-1] + h_new.shape, np.nan) for _ in range(3))
+        for i in np.ndindex(h_src.shape[:-1]):
+            valid = np.isfinite(h_src[i]) & np.isfinite(t_src[i]) & np.isfinite(e_src[i])
+            if valid.sum() < 2:
+                continue
+            h, t, e, p = h_src[i][valid], t_src[i][valid], e_src[i][valid], p_src[valid]
+            t_new[i] = np.interp(h_new, h, t)
+            p_new[i] = np.exp(np.interp(h_new, h, np.log(p)))
+            e_new[i] = np.exp(np.interp(h_new, h, np.log(np.maximum(e, 1e-10))))
+            below = h_new < h[0]
+            p_new[i][below], t_new[i][below], e_new[i][below] = extrapolate_met_parameters(
+                p[0], t[0], e[0], h[0], h_new[below]
             )
-        elif isinstance(h_max_cfg, (int, float)):
-            h_max = h_max_cfg
-        else:
-            raise ValueError("resample_h_max (resample_h[1]) must be float or None")
 
-        if isinstance(interval_cfg, (int, float)):
-            interval = interval_cfg
-        else:
-            raise ValueError("resample_h_interval (resample_h[2]) must be int or float")
-
-        target_h_vals = np.arange(h_min, h_max, interval)  # meters
-
-        # Create output dataset with number, site_index, time and h
-        ds_new = xr.Dataset(
-            coords={
-                "number": ds.number,
-                "site_index": ds.site_index,
-                "time": ds.time,
-                "h": target_h_vals,
-            }
+        dims = dims[:-1] + ("h",)
+        site = [v for v in ("lat", "lon", "alt", "site") if v in ds.variables]
+        self.ds = (
+            ds[site]
+            .drop_vars("pressure_level", errors="ignore")
+            .assign_coords(h=h_new)
+            .assign(p=(dims, p_new), t=(dims, t_new), e=(dims, e_new))
+            .sortby("h", ascending=False)
         )
-
-        def _interp_profile(n_idx, site_idx, time0):
-            # Select profile (retains vertical dimension 'pressure_level')
-            profile = ds.sel(number=n_idx, site_index=site_idx, time=time0)
-
-            h_src = np.squeeze(profile["h"].data)
-            p_src = np.squeeze(profile["p"].data)  # hPa
-            t_src = np.squeeze(profile["t"].data)  # K
-            e_src = np.squeeze(profile["e"].data)  # hPa
-
-            # Helper to remove NaNs
-            valid_mask = np.isfinite(h_src) & np.isfinite(p_src)
-            if not np.any(valid_mask):
-                nan_arr = np.full_like(target_h_vals, np.nan)
-                return (n_idx, site_idx, time0, nan_arr, nan_arr, nan_arr)
-
-            h_src = h_src[valid_mask]
-            p_src = p_src[valid_mask]
-            t_src = t_src[valid_mask]
-            e_src = e_src[valid_mask]
-
-            # Sort by height for interpolation (ascending)
-            sort_idx = np.argsort(h_src)
-            h_s = h_src[sort_idx]
-            p_s = p_src[sort_idx]
-            t_s = t_src[sort_idx]
-            e_s = e_src[sort_idx]
-
-            # Determine interpolation zones (below vs inside/above model grid)
-            h1 = h_s[0]
-            mask_extrap = target_h_vals < h1
-            mask_interp = ~mask_extrap
-
-            # Prepare Result Arrays
-            p_res = np.empty_like(target_h_vals)
-            t_res = np.empty_like(target_h_vals)
-            e_res = np.empty_like(target_h_vals)
-
-            # Interpolation (within model bounds)
-            if np.any(mask_interp):
-                h_in = target_h_vals[mask_interp]
-
-                # T: Linear
-                fn_t = interp1d(h_s, t_s, kind="linear", fill_value="extrapolate")
-                t_res[mask_interp] = fn_t(h_in)
-
-                # P: Log-Linear
-                log_p_s = np.log(np.maximum(p_s, 1e-10))
-                fn_p = interp1d(h_s, log_p_s, kind="linear", fill_value="extrapolate")
-                p_res[mask_interp] = np.exp(fn_p(h_in))
-
-                # e: Log-Linear
-                log_e_s = np.log(np.maximum(e_s, 1e-10))
-                fn_e = interp1d(h_s, log_e_s, kind="linear", fill_value="extrapolate")
-                e_res[mask_interp] = np.exp(fn_e(h_in))
-
-            # Extrapolation (below bottom level)
-            if np.any(mask_extrap):
-                h_ex = target_h_vals[mask_extrap]
-
-                # Use values at lowest model level as base
-                p1 = p_s[0]
-                t1 = t_s[0]
-                e1 = e_s[0]
-
-                # Call helper function for consistent physics
-                p2, t2, e2 = extrapolate_met_parameters(p1, t1, e1, h1, h_ex)
-
-                # Store results
-                e_res[mask_extrap] = e2
-                t_res[mask_extrap] = t2
-                p_res[mask_extrap] = p2
-
-            return (n_idx, site_idx, time0, p_res, t_res, e_res)
-
-        # Resample all profiles in parallel using joblib
-        # We iterate over profiles, not parameters, and compute all 3 params at once
-        n_tasks = len(ds.number) * len(ds.site_index) * len(ds.time)
-        with joblib_rich_progress("6/10: Resample to Ellipsoidal (WMO)", total=n_tasks):
-            results = Parallel(n_jobs=self.n_jobs, batch_size=self.batch_size)(
-                delayed(_interp_profile)(n, s, t)
-                for n in ds.number.values
-                for s in ds.site_index.values
-                for t in ds.time.values
-            )
-
-        # Unpack results into buffers
-        shape = (len(ds.number), len(ds.site_index), len(ds.time), len(target_h_vals))
-        buf_p = np.full(shape, np.nan)
-        buf_t = np.full(shape, np.nan)
-        buf_e = np.full(shape, np.nan)
-
-        n_map = {n: i for i, n in enumerate(ds.number.values)}
-        s_map = {s: i for i, s in enumerate(ds.site_index.values)}
-        t_map = {t: i for i, t in enumerate(ds.time.values)}
-
-        for n_idx, s_idx, t_idx, p_arr, t_arr, e_arr in results:
-            ni, si, ti = n_map[n_idx], s_map[s_idx], t_map[t_idx]
-            buf_p[ni, si, ti, :] = p_arr
-            buf_t[ni, si, ti, :] = t_arr
-            buf_e[ni, si, ti, :] = e_arr
-
-        # Create DataArrays
-        dims = ("number", "site_index", "time", "h")
-        coords = {
-            "number": ds.number,
-            "site_index": ds.site_index,
-            "time": ds.time,
-            "h": target_h_vals,
-        }
-
-        ds_new["p"] = xr.DataArray(buf_p, dims=dims, coords=coords)
-        ds_new["p"].attrs["units"] = "hPa"
-
-        ds_new["t"] = xr.DataArray(buf_t, dims=dims, coords=coords)
-        ds_new["t"].attrs["units"] = "K"
-
-        ds_new["e"] = xr.DataArray(buf_e, dims=dims, coords=coords)
-        ds_new["e"].attrs["units"] = "hPa"
-
-        # Copy site information and sort by height for consistency
-        ds_new["lon"], ds_new["lat"], ds_new["site"] = ds.lon, ds.lat, ds.site
-        self.ds = ds_new.sortby("h", ascending=False)
 
     @track_step("7/10: Compute refractive index")
     def compute_refractive_index(self) -> None:
@@ -1070,6 +868,8 @@ class ZTDNWMGenerator:
     @track_step("8/10: Compute top-level delays")
     def compute_top_level_delay(self) -> None:
         """Compute ZHD at top model level using Saastamoinen model (boundary condition).
+
+        Constants of Davis et al. (1985).
 
         Input: p (hPa), lat (deg), h (m)
         Output: zhd, zwd, ztd (m)
@@ -1103,32 +903,15 @@ class ZTDNWMGenerator:
         top["ztd"] = top.zhd
         self.top_level = top
 
-    @track_step("9/10: Perform Simpson integration")
-    def simpson_numerical_integration(self) -> None:
-        """Integrate refractivity from top to each level using Simpson's rule.
+    @track_step("9/10: Integrate over height")
+    def height_numerical_integration(self) -> None:
+        """Integrate refractivity from top to each height using Simpson's rule.
 
         Output: ztd, zhd, zwd (m)
         """
-        ds = (
-            self.ds.sortby("pressure_level")
-            if self.vertical_dimension == "pressure_level"
-            else self.ds
-        )
-
-        # Reorder dimensions for integration
-        dim_order = ("number", "time", "site_index", self.vertical_dimension)
-
-        # Handle h: when vertical_level="h", h is a 1D coordinate; otherwise it's a variable
-        if self.vertical_dimension == "h":
-            # h is a 1D coordinate, broadcast to match other variables
-            h_vals = ds.h.values  # 1D array
-            # Get shape from a variable that has full dims
-            ref_var = ds["n"].transpose(*dim_order)
-            h = np.broadcast_to(h_vals, ref_var.shape)
-        else:
-            h = ds.h.transpose(*dim_order).values
-
-        x = -h  # Negative for downward integration
+        ds = self.ds  # descending height
+        dim_order = ("number", "time", "site_index", "h")
+        x = -ds.h.values  # Negative for downward integration
 
         for zxd, n in [("ztd", "n"), ("zwd", "n_w"), ("zhd", "n_h")]:
             y = (
@@ -1179,275 +962,63 @@ class ZTDNWMGenerator:
 
         self.ds = ds
 
-    def _vertical_interp_vectorized(self, ds, alt_da, log_cubic_interp) -> xr.Dataset:
-        """Vectorized vertical interpolation for small workloads."""
-        result = xr.apply_ufunc(
-            log_cubic_interp,
-            ds.h,
-            ds.ztd,
-            alt_da,
-            input_core_dims=[
-                [self.vertical_dimension],
-                [self.vertical_dimension],
-                [],
-            ],
-            output_core_dims=[[]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        da = result.expand_dims(h=[0]).transpose("number", "site_index", "time", "h")
-        return xr.Dataset({"ztd": da})
-
-    def _vertical_interp_parallel(
-        self,
-        ds,
-        h_all,
-        ztd_all,
-        alt,
-        log_cubic_interp,
-        num_dim,
-        time_dim,
-        site_dim,
-        total_tasks,
-    ) -> xr.Dataset:
-        """Parallel vertical interpolation for heavy workloads."""
-        out = np.empty((num_dim, time_dim, site_dim), dtype=float)
-
-        def _interp_one(n, t, s):
-            return log_cubic_interp(h_all[n, t, s], ztd_all[n, t, s], alt[s])
-
-        with joblib_rich_progress("10/10: Vertical Interpolation", total=total_tasks):
-            flat = Parallel(n_jobs=self.n_jobs, batch_size=self.batch_size)(
-                delayed(_interp_one)(n, t, s)
-                for n in range(num_dim)
-                for t in range(time_dim)
-                for s in range(site_dim)
-            )
-        out[:] = np.array(flat).reshape(num_dim, time_dim, site_dim)
-        da = xr.DataArray(
-            out,
-            dims=("number", "time", "site_index"),
-            coords={
-                "number": ds.number,
-                "time": ds.time,
-                "site_index": ds.site_index,
-            },
-        ).transpose("number", "site_index", "time")
-        return xr.Dataset({"ztd": da})
-
     @track_step("10/10: Interpolate to site height")
     def vertical_interpolate_to_site(self) -> xr.Dataset:
+        """Interpolate ZTD to the station altitudes, or extrapolate below the lowest level.
+
+        Between levels, a cubic Hermite polynomial matches ZTD and its derivative
+        dZTD/dh = -1e-6 N at both levels.
+        """
         ds = self.ds
+        dims = ("number", "time", "site_index", self.vertical_dimension)
+        h, ztd, n, p, t, e = (
+            ds[v].broadcast_like(ds.n).transpose(*dims).values
+            for v in ("h", "ztd", "n", "p", "t", "e")
+        )
+        alt = np.broadcast_to(ds.alt.values, h.shape[:-1])
 
-        def log_linear_interp(
-            x: np.ndarray, y: np.ndarray, xnew: np.ndarray
-        ) -> np.ndarray:
-            """Log-linear interpolation assuming the input is sorted."""
-            if x[0] > x[-1]:
-                x, y = x[::-1], y[::-1]
-            mask = np.isfinite(y)
-            x_filt, y_filt = x[mask], y[mask]
-            if x_filt.size < 2:
-                raise ValueError(
-                    f"Not enough valid points: only {x_filt.size} available"
-                )
-            log_y = np.log(np.maximum(y_filt, 1e-12))
-            return np.exp(np.interp(xnew, x_filt, log_y))
+        # Levels are in descending height: index of the level below the station
+        low = np.clip((h >= alt[..., np.newaxis]).sum(axis=-1), 1, h.shape[-1] - 1)
 
-        # Broadcast h and ztd when vertical_dimension is h
-        if self.vertical_dimension == "h":
-            h_da, ztd_da = xr.broadcast(ds.h, ds.ztd)
-        else:
-            h_da = ds.h
-            ztd_da = ds.ztd
+        def at(values, level):
+            return np.take_along_axis(values, level[..., np.newaxis], axis=-1)[..., 0]
 
-        h_all = h_da.transpose(
-            "number", "time", "site_index", self.vertical_dimension
-        ).values
-        ztd_all = ztd_da.transpose(
-            "number", "time", "site_index", self.vertical_dimension
-        ).values
-        alt = ds.alt.values
-        num_dim, time_dim, site_dim, _ = ztd_all.shape
-        total_tasks = num_dim * time_dim * site_dim
+        dh = at(h, low - 1) - at(h, low)
+        w = (alt - at(h, low)) / dh
+        out = (
+            (1 + 2 * w) * (1 - w) ** 2 * at(ztd, low)
+            + w**2 * (3 - 2 * w) * at(ztd, low - 1)
+            - 1e-6 * dh * (w * (1 - w) ** 2 * at(n, low) - w**2 * (1 - w) * at(n, low - 1))
+        )
 
-        # Pressure Level Mode: Hybrid Vectorized Scheme
-        # Uses Log-Linear Interpolation for sites within grid and WMO Physics Extrapolation for sites below grid
-        if self.vertical_dimension == "pressure_level":
-            p_values = ds.pressure_level.values
-            t_all = ds.t.transpose(
-                "number", "time", "site_index", "pressure_level"
-            ).values
-            e_all = ds.e.transpose(
-                "number", "time", "site_index", "pressure_level"
-            ).values
-
-            # Refractivity gives the exact slope dZTD/dh = -N, used with "pressure" integration
-            use_slope = self._integration_method == "pressure"
-            n_all = (
-                ds.n.transpose("number", "time", "site_index", "pressure_level").values
-                if use_slope
-                else ztd_all
+        below = alt < h[..., -1]
+        if below.any():
+            out[below] = calc_wmo_ztd_extrapolation(
+                h_bottom=h[..., -1][below],
+                ztd_bottom=ztd[..., -1][below],
+                p_bottom=p[..., -1][below],
+                t_bottom=t[..., -1][below],
+                e_bottom=e[..., -1][below],
+                h_site=alt[below],
+                refractive_index_constants=self.refractive_index_constants,
             )
 
-            # Compute Bottom Heights (vectorized)
-            h_bottom_all = np.nanmin(h_all, axis=-1)
-
-            # Identify sites needing extrapolation (below model bottom)
-            alt_broadcast = alt[np.newaxis, np.newaxis, :]
-            mask_extrap = alt_broadcast < h_bottom_all
-            n_extrap = np.sum(mask_extrap)
-            n_interp = total_tasks - n_extrap
-            logger.debug(f"Interpolation: {n_interp}, Extrapolation: {n_extrap}")
-
-            # Initialize output buffer
-            out = np.empty((num_dim, time_dim, site_dim), dtype=float)
-
-            # A. Vectorized Interpolation Path
-            if n_interp > 0:
-                interp_indices = np.where(~mask_extrap)
-                n_idx, t_idx, s_idx = interp_indices
-
-                h_in = h_all[n_idx, t_idx, s_idx, :]
-                ztd_in = ztd_all[n_idx, t_idx, s_idx, :]
-                n_in = n_all[n_idx, t_idx, s_idx, :]
-                h_out = alt[s_idx]
-
-                def _vectorized_interp_kernel(h_batch, z_batch, n_batch, h_target_batch):
-                    """Vectorized Log-Linear (or cubic Hermite) Interpolation."""
-                    if h_batch[0, 0] > h_batch[0, -1]:
-                        h_batch = np.flip(h_batch, axis=1)
-                        z_batch = np.flip(z_batch, axis=1)
-                        n_batch = np.flip(n_batch, axis=1)
-
-                    log_z = np.log(np.maximum(z_batch, 1e-12))
-
-                    # Find bounding indices
-                    mask_ge = h_batch >= h_target_batch[:, None]
-                    idx = np.clip(np.argmax(mask_ge, axis=1), 1, h_batch.shape[1] - 1)
-
-                    rows = np.arange(len(idx))
-                    x1, x2 = h_batch[rows, idx - 1], h_batch[rows, idx]
-                    y1, y2 = log_z[rows, idx - 1], log_z[rows, idx]
-
-                    denom = x2 - x1
-                    denom[denom == 0] = 1e-12
-                    w = (h_target_batch - x1) / denom
-
-                    if use_slope:
-                        z1, z2 = z_batch[rows, idx - 1], z_batch[rows, idx]
-                        m1 = -1e-6 * n_batch[rows, idx - 1] * denom
-                        m2 = -1e-6 * n_batch[rows, idx] * denom
-                        return (
-                            (1 + 2 * w) * (1 - w) ** 2 * z1
-                            + w * (1 - w) ** 2 * m1
-                            + w**2 * (3 - 2 * w) * z2
-                            - w**2 * (1 - w) * m2
-                        )
-
-                    return np.exp(y1 + w * (y2 - y1))
-
-                # Execute based on batch size
-                if n_interp <= self.batch_size:
-                    res_interp = _vectorized_interp_kernel(h_in, ztd_in, n_in, h_out)
-                else:
-                    n_chunks = int(np.ceil(n_interp / self.batch_size))
-                    h_chunks = np.array_split(h_in, n_chunks)
-                    z_chunks = np.array_split(ztd_in, n_chunks)
-                    n_in_chunks = np.array_split(n_in, n_chunks)
-                    t_chunks = np.array_split(h_out, n_chunks)
-
-                    results_chunks = Parallel(n_jobs=self.n_jobs)(
-                        delayed(_vectorized_interp_kernel)(hc, zc, nc, tc)
-                        for hc, zc, nc, tc in zip(
-                            h_chunks, z_chunks, n_in_chunks, t_chunks
-                        )
-                    )
-                    res_interp = np.concatenate(results_chunks)
-
-                out[n_idx, t_idx, s_idx] = res_interp
-                logger.debug(
-                    f"Vectorized interpolation completed for {n_interp} points"
-                )
-
-            # B. Vectorized Extrapolation Path (WMO Physics)
-            if n_extrap > 0:
-                extrap_indices = np.where(mask_extrap)
-
-                # Bottom level index (highest pressure = lowest height)
-                bottom_level_idx = np.nanargmin(h_all, axis=-1)
-
-                n_idx, t_idx, s_idx = extrap_indices
-                bottom_idx_flat = bottom_level_idx[n_idx, t_idx, s_idx]
-
-                h_bottom_ext = h_bottom_all[n_idx, t_idx, s_idx]
-                ztd_bottom_ext = ztd_all[n_idx, t_idx, s_idx, bottom_idx_flat]
-                p_bottom_ext = p_values[bottom_idx_flat]
-                t_bottom_ext = t_all[n_idx, t_idx, s_idx, bottom_idx_flat]
-                e_bottom_ext = e_all[n_idx, t_idx, s_idx, bottom_idx_flat]
-                h_site_ext = alt[s_idx]
-
-                ztd_site = calc_wmo_ztd_extrapolation(
-                    h_bottom=h_bottom_ext,
-                    ztd_bottom=ztd_bottom_ext,
-                    p_bottom=p_bottom_ext,
-                    t_bottom=t_bottom_ext,
-                    e_bottom=e_bottom_ext,
-                    h_site=h_site_ext,
-                    refractive_index_constants=self.refractive_index_constants,
-                )
-
-                out[n_idx, t_idx, s_idx] = ztd_site
-                logger.debug(f"WMO extrapolation completed for {n_extrap} points")
-
-            da = xr.DataArray(
-                out,
-                dims=("number", "time", "site_index"),
-                coords={
-                    "number": ds.number,
-                    "time": ds.time,
-                    "site_index": ds.site_index,
-                },
-            ).transpose("number", "site_index", "time")
-            ds_site = xr.Dataset({"ztd": da})
-
-        # Height Mode (No extrapolation needed usually as resampling handles it)
-        else:
-            if total_tasks <= self.batch_size:
-                alt_da = (
-                    xr.DataArray(
-                        alt, dims="site_index", coords={"site_index": ds.site_index}
-                    )
-                    .expand_dims(number=ds.number, time=ds.time)
-                    .transpose("number", "site_index", "time")
-                )
-                ds_site = self._vertical_interp_vectorized(
-                    ds, alt_da, log_linear_interp
-                )
-
-            else:
-                ds_site = self._vertical_interp_parallel(
-                    ds,
-                    h_all,
-                    ztd_all,
-                    alt,
-                    log_linear_interp,
-                    num_dim,
-                    time_dim,
-                    site_dim,
-                    total_tasks,
-                )
-
+        ds_site = xr.Dataset(
+            {"ztd": (dims[:-1], out)},
+            coords={d: ds[d] for d in dims[:-1] if d in ds.coords},
+        ).transpose("number", "site_index", "time")
         ds_site["site"] = ds.site
         return ds_site
 
+    def _has_complete_profiles(self) -> bool:
+        return not any(self.ds[v].isnull().any().item() for v in ("t", "q", "h"))
+
     def _require_complete_profiles(self) -> None:
         """Raise an error if profiles contain NaN, e.g. masked levels below the surface."""
-        if any(self.ds[v].isnull().any().item() for v in ("t", "q", "h")):
+        if not self._has_complete_profiles():
             raise ValueError(
                 "NaN values found in the interpolated profiles. Check that all stations are "
-                "inside the grid. For data with masked levels use vertical_level='h'"
+                "inside the grid. For data with masked levels use vertical_coordinate='height'"
             )
 
     def _run_core_pipeline(self) -> None:
@@ -1458,18 +1029,21 @@ class ZTDNWMGenerator:
         self.geopotential_to_orthometric()
         self.orthometric_to_ellipsoidal()
         self.compute_e()
-        if self._integration_method == "pressure" or self._resample_p is not None:
+        if self.vertical_coordinate == "pressure":
             self._require_complete_profiles()
-        if self.vertical_dimension != "pressure_level":
+        if self.correct_humidity and "sp" in self.ds and "tcwv" in self.ds:
+            if self._has_complete_profiles():
+                self.correct_humidity_between_levels()
+            else:
+                logger.warning("Humidity is not corrected: the profiles have missing values")
+        if self.vertical_coordinate == "height":
             self.resample_to_ellipsoidal()
-        elif self._resample_p is not None:
-            self.resample_to_pressure()
         self.compute_refractive_index()
         self.compute_top_level_delay()
-        if self._integration_method == "pressure":
+        if self.vertical_coordinate == "pressure":
             self.pressure_numerical_integration()
         else:
-            self.simpson_numerical_integration()
+            self.height_numerical_integration()
 
     def _run_pipeline_long_dataset(self) -> xr.Dataset:
         """Run pipeline and return Dataset for long-format conversion."""
@@ -1478,10 +1052,13 @@ class ZTDNWMGenerator:
 
         levels = self.ds.get("pressure_level")
         self._run_core_pipeline()
-        if self._resample_p is not None and self.resample_p == "auto":
-            # Levels inserted automatically are not part of the output
+        if self.vertical_coordinate == "pressure":
+            # Inserted levels are not part of the output
             self.ds = self.ds.sel(pressure_level=levels[levels > 0].values, method="nearest")
-        return self.ds[["ztd", "site", "h"]]
+        ds = self.ds[["ztd", "site", "h"]]
+        if self.location is None:
+            ds = ds.drop_vars(["site_index", "lat", "lon"])  # site contains (lat, lon)
+        return ds
 
     def _run_pipeline_site_dataset(self) -> xr.Dataset:
         """Run pipeline and return site-level Dataset."""
@@ -1554,7 +1131,7 @@ class ZTDNWMGenerator:
         if output not in ("long", "matrix"):
             raise ValueError("output must be either 'long' or 'matrix'")
 
-        logger.debug(f"Start ZTD computation (vertical='{self.vertical_dimension}')")
+        logger.debug(f"Start ZTD computation (vertical='{self.vertical_coordinate}')")
         self.read_met_file()
 
         all_times = self.ds.time.values
