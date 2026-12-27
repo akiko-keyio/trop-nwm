@@ -16,7 +16,7 @@ TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟�
 | **气压层数** | | | 37 | 14 | 33 |
 | **下载** | | | [气压层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels)、[单层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) | [ECMWF 公开数据](https://www.ecmwf.int/en/forecasts/datasets/open-data) | [NOMADS](https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl) |
 
-单层数据用于[比湿修正](#比湿修正)，HRES 和 ENS 的气压层较少，建议提供。单层数据在单独的文件中时，通过 `surface_path` 传入。
+单层数据用于[比湿修正](#比湿修正)，HRES 和 ENS 的气压层较少，建议提供。单层数据在单独的文件中时，通过 `nwm_single_level_path` 传入。
 
 ---
 
@@ -26,17 +26,18 @@ TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟�
 
 ```python
 ZTDNWMGenerator(
-    nwm_path,
+    nwm_pressure_level_path,
     location=None,
     *,
-    surface_path=None,
-    egm_type="egm96-5",
-    vertical_coordinate="pressure",
-    resample_h=(None, None, 50),
-    tcwv_humidity_correction=True,
+    nwm_single_level_path=None,
+    output_mode="point",
     horizontal_interpolation_method="linear",
-    interp_to_site=True,
+    egm_type="egm96-5",
+    tcwv_humidity_correction=True,
+    resample_p=0.05,
     refractive_index_constants="aparicio2026",
+    integration_method="pressure",
+    resample_h=(None, None, 50),
     n_jobs=-1,
     time_batch_size=None,
     progress_mode="rich",
@@ -47,37 +48,49 @@ ZTDNWMGenerator(
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `nwm_path` | str / Path | 必需 | NWM 气压层数据文件路径 |
-| `location` | DataFrame | `None` | 站点坐标，包含 `lat`、`lon`、`alt`、`site` 列。为 `None` 时在 NWM 原始网格上计算 |
-| `surface_path` | str / Path | `None` | NWM 单层数据文件路径。`nwm_path` 已包含单层数据时不需要 |
-| `egm_type` | str | `"egm96-5"` | 大地水准面模型：`"egm96-5"` 或 `"egm2008-1"` |
-| `vertical_coordinate` | str | `"pressure"` | 积分的垂直坐标：`"pressure"`（气压）或 `"height"`（椭球高）（详见[数值积分与边界条件](#数值积分与边界条件)） |
-| `resample_h` | tuple | `(None, None, 50)` | 椭球高网格 `(h_min, h_max, interval)`，单位米，仅用于 `"height"`。`None` 自动确定 |
-| `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正气压层之间的比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
+| `nwm_pressure_level_path` | str / Path | 必需 | NWM pressure level 数据文件路径 |
+| `nwm_single_level_path` | str / Path | `None` | NWM single level 数据文件路径，用于比湿修正。`nwm_pressure_level_path` 的文件已包含这些变量时不需要 |
+| `location` | DataFrame | `None` | 需要计算 ZTD 的位置，包含 `site`（名称）、`lat`（纬度，°）、`lon`（经度，°）和 `alt`（椭球高，m）四列。为 `None` 时计算 NWM 各网格点的 ZTD 垂直剖面 |
+| `output_mode` | str | `"point"` | 输出形式：`"point"` 输出给定高程处的 ZTD，`"vertical_profile"` 输出 ZTD 垂直剖面（详见 [run()](#run)） |
 | `horizontal_interpolation_method` | str | `"linear"` | 水平插值方法，传递给 `scipy.interpolate.RegularGridInterpolator` |
-| `interp_to_site` | bool | `True` | `True`：输出站点 ZTD；`False`：输出完整垂直剖面 |
+| `egm_type` | str | `"egm96-5"` | 大地水准面模型：`"egm96-5"` 或 `"egm2008-1"` |
+| `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正气压层之间的比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
+| `resample_p` | float | `0.05` | 修正比湿时，在气压层之间插入新层的最大 $\ln p$ 间隔，0.05 约合高度 400 m（详见[比湿修正](#比湿修正)） |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（详见[大气折射率](#大气折射率)） |
+| `integration_method` | str | `"pressure"` | ZTD 的积分方法：`"pressure"` 直接在气压层上对气压积分；`"height"` 先插值到等间距高度，再对高度积分（详见[数值积分与边界条件](#数值积分与边界条件)） |
+| `resample_h` | tuple | `(None, None, 50)` | 设置 `integration_method="height"` 时使用的高度网格，依次为最低高度、最高高度和间隔（m）。最低或最高高度为 `None` 时由数据自动确定（详见[气象参数垂直插值和外推](#气象参数垂直插值和外推)） |
 | `n_jobs` | int | `-1` | 并行线程数，`-1` 使用全部 CPU |
 | `time_batch_size` | int / None | `None` | 设置后按此大小分批处理时间维度，降低内存峰值 |
 | `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（动态显示）或 `"simple"`（日志输出） |
 
 ### run()
 
-执行 ZTD 计算流程。
+执行 ZTD 计算流程，返回 `DataFrame`，内容由参数 `output_mode` 决定。若结果中存在 NaN 值，抛出 `ValueError`。
 
-**返回** `DataFrame`，包含以下列：
+#### 给定位置的 ZTD
+
+设置 `output_mode="point"`（默认）时，返回给定经纬度和高程处的 ZTD：
 
 | 列名 | 类型 | 说明 |
 |------|------|------|
 | `time` | datetime64 | 时间戳 |
-| `site` | str | 站点标识符 |
+| `site` | str | 位置名称 |
 | `ztd` | float | 天顶对流层延迟（mm） |
 
-当 `interp_to_site=False` 时，额外包含 `h` 列（高度层，单位 m）。
+#### ZTD 垂直剖面
 
-处理集合产品（如包含多个成员的 EDA）时，输出会包含 `number` 列标识各集合成员。
+设置 `output_mode="vertical_profile"` 时，返回给定经纬度处各高度层的 ZTD：
 
-若最终结果中存在 NaN 值，抛出 `ValueError`。
+| 列名 | 类型 | 说明 |
+|------|------|------|
+| `time` | datetime64 | 时间戳 |
+| `site` | str | 位置名称 |
+| `h` | float | 高度层的椭球高（m） |
+| `ztd` | float | 该高度层的天顶对流层延迟（mm） |
+
+#### 集合产品
+
+数据包含多个集合成员（如 ENS、EDA）时，额外附带 `number` 列，表示集合成员的编号。
 
 ---
 
@@ -91,10 +104,10 @@ ZTDNWMGenerator(
 | 2 | [高程系统转换](#高程系统转换)：将位势转换为椭球高 | `egm_type="egm96-5"` |
 | 3 | [水汽压计算](#水汽压计算) | - |
 | 4 | [比湿修正](#比湿修正)：用整层水汽总量修正气压层之间的比湿 | `tcwv_humidity_correction=True` |
-| 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `vertical_coordinate="height"` |
+| 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `integration_method="height"` |
 | 6 | [大气折射率](#大气折射率) | `refractive_index_constants="aparicio2026"` |
-| 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `vertical_coordinate="pressure"` |
-| 8 | [对流层延迟垂直插值与外推](#对流层延迟垂直插值与外推)：将 ZTD 插值到站点高程 | `interp_to_site=True` |
+| 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `integration_method="pressure"` |
+| 8 | [对流层延迟垂直插值与外推](#对流层延迟垂直插值与外推)：将 ZTD 插值到给定高程 | `output_mode="point"` |
 
 ### 高程系统转换
 
@@ -165,7 +178,7 @@ $$
 
 设置 `tcwv_humidity_correction=True`（默认）且提供 `sp` 和 `tcwv` 时执行此步骤。
 
-**第一步**：在气压层之间插入新层，用于表示两层之间的比湿。新层的 $\ln p$ 间隔不超过 0.05（约 400 m），其 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
+**第一步**：在气压层之间插入新层，用于表示两层之间的比湿。新层的 $\ln p$ 间隔不超过 `resample_p`（默认 0.05，约 400 m），其 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
 
 **第二步**：调整新层的比湿，使水汽总量等于 `tcwv`。原始气压层的比湿由模式给出，保持不变。调整后的比湿为：
 
@@ -210,7 +223,7 @@ $$
 
 ### 气象参数垂直插值和外推
 
-设置 `vertical_coordinate="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$，网格的最低、最高高度和间隔由 `resample_h=(h_min, h_max, interval)` 设置。
+设置 `integration_method="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$，网格的最低、最高高度和间隔由 `resample_h=(h_min, h_max, interval)` 设置。
 
 **插值**（ $h_k \ge h_{bottom}$）：
 
@@ -348,7 +361,7 @@ $$
 ```python
 # 例：使用 Bevis et al. (1994) 的常数 (k1, k2, k3)
 custom = (77.60, 70.40, 373900.0)
-zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
+zg = ZTDNWMGenerator(nwm_pressure_level_path="data.nc", location=loc, refractive_index_constants=custom)
 ```
 
 ### 数值积分与边界条件
@@ -359,18 +372,18 @@ $$
 \text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
-积分方式通过参数 `vertical_coordinate` 设置：
+积分方法通过参数 `integration_method` 设置：
 
-| 设置 | 积分方式 |
+| 设置 | 积分方法 |
 |------|------|
-| `vertical_coordinate="pressure"`（默认） | [对气压积分](#对气压积分) |
-| `vertical_coordinate="height"` | [对高度积分](#对高度积分) |
+| `integration_method="pressure"`（默认） | [对气压积分](#对气压积分) |
+| `integration_method="height"` | [对高度积分](#对高度积分) |
 
-地面以下的气压层为缺测值时，须设置 `vertical_coordinate="height"`。
+地面以下的气压层为缺测值时，须设置 `integration_method="height"`。
 
 #### 对气压积分
 
-设置 `vertical_coordinate="pressure"`（默认）时使用。静力平衡方程 $dh = -dp / (\rho_m g)$ 将对高度的积分转换为对气压的积分：
+设置 `integration_method="pressure"`（默认）时使用。静力平衡方程 $dh = -dp / (\rho_m g)$ 将对高度的积分转换为对气压的积分：
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
@@ -396,7 +409,7 @@ $$
 
 #### 对高度积分
 
-设置 `vertical_coordinate="height"` 时使用。先将气象参数[重采样到等间距椭球高网格](#气象参数垂直插值和外推)，再用 Simpson 法对高度积分。
+设置 `integration_method="height"` 时使用。先将气象参数[重采样到等间距椭球高网格](#气象参数垂直插值和外推)，再用 Simpson 法对高度积分。
 
 #### 顶层以上的延迟
 
@@ -410,7 +423,7 @@ $$
 
 ### 对流层延迟垂直插值与外推
 
-数值积分生成所有站点坐标和高度层上的三维 ZTD 数据。设置 `interp_to_site=True` 时将 ZTD 插值或外推至站点高程。
+数值积分得到给定经纬度处各高度层的 ZTD，即 ZTD 垂直剖面。`output_mode="point"`（默认）时，再将 ZTD 插值或外推到给定高程。
 
 **插值**（站点在相邻高度层之间， $h_{site} \ge h_{bottom}$）：
 

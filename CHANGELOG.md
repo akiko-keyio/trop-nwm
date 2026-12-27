@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+ZTD does not change with the default settings.
+
+### Fixed
+
+- With integration over height (`vertical_coordinate="height"` in 0.2.0), the `time` and `number` columns contained 0, 1, 2, … instead of the actual times and ensemble members. ZTD values were not affected.
+- A height grid that reaches above the highest level with data raises an error. Before, meteorological parameters were kept constant above that level, which made ZTD too large.
+
+### Parameters
+
+| 0.2.0 | 0.3.0 |
+|-------|-------|
+| `nwm_path` | `nwm_pressure_level_path` |
+| `surface_path` | `nwm_single_level_path` |
+| `interp_to_site=True` (default) | `output_mode="point"` (default) |
+| `interp_to_site=False` | `output_mode="vertical_profile"` |
+| `vertical_coordinate` | `integration_method`, with the same values `"pressure"` (default) and `"height"` |
+| - | `resample_p=0.05`: spacing in ln(p) of the levels inserted to correct the humidity, previously fixed |
+
+The old names raise a `TypeError`.
+
+Development versions between 0.1.0 and 0.2.0 also had an `integration_method`, with other values. `"pressure"` has the same meaning as before. `"auto"` and `"simpson"`, which applied Simpson's rule also to the pressure levels, are no longer available and raise a `ValueError`; use `"height"` to integrate over equally spaced heights.
+
 ## 0.2.0
 
 **Default results change.** ZTD is about 3 mm smaller on average for ERA5 (37 levels), and can change by more than 1 cm at individual sites for data with 13 or 14 pressure levels, such as ECMWF open data. Results of 0.1.0 on pressure levels cannot be reproduced with options of this version; install 0.1.0 if they are needed:

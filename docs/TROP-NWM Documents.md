@@ -16,7 +16,7 @@ TROP-NWM computes Zenith Tropospheric Delay (ZTD) from three-dimensional numeric
 | **Number of pressure levels** | | | 37 | 14 | 33 |
 | **Download** | | | [pressure levels](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels), [single levels](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) | [ECMWF open data](https://www.ecmwf.int/en/forecasts/datasets/open-data) | [NOMADS](https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl) |
 
-Single-level data are used for the [humidity correction](#humidity-correction) and are recommended for HRES and ENS, which have few pressure levels. If they are in a separate file, pass it with `surface_path`.
+Single-level data are used for the [humidity correction](#humidity-correction) and are recommended for HRES and ENS, which have few pressure levels. If they are in a separate file, pass it with `nwm_single_level_path`.
 
 ---
 
@@ -26,17 +26,18 @@ Single-level data are used for the [humidity correction](#humidity-correction) a
 
 ```python
 ZTDNWMGenerator(
-    nwm_path,
+    nwm_pressure_level_path,
     location=None,
     *,
-    surface_path=None,
-    egm_type="egm96-5",
-    vertical_coordinate="pressure",
-    resample_h=(None, None, 50),
-    tcwv_humidity_correction=True,
+    nwm_single_level_path=None,
+    output_mode="point",
     horizontal_interpolation_method="linear",
-    interp_to_site=True,
+    egm_type="egm96-5",
+    tcwv_humidity_correction=True,
+    resample_p=0.05,
     refractive_index_constants="aparicio2026",
+    integration_method="pressure",
+    resample_h=(None, None, 50),
     n_jobs=-1,
     time_batch_size=None,
     progress_mode="rich",
@@ -47,37 +48,49 @@ ZTDNWMGenerator(
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `nwm_path` | str / Path | required | Path to the NWM pressure-level data file |
-| `location` | DataFrame | `None` | Station coordinates with `lat`, `lon`, `alt`, `site` columns. If `None`, computes ZTD on the original NWM grid |
-| `surface_path` | str / Path | `None` | Path to the NWM single-level data file. Not needed if `nwm_path` contains the single-level data |
-| `egm_type` | str | `"egm96-5"` | Geoid model: `"egm96-5"` or `"egm2008-1"` |
-| `vertical_coordinate` | str | `"pressure"` | Vertical coordinate of the integration: `"pressure"` or `"height"` (ellipsoidal height) (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
-| `resample_h` | tuple | `(None, None, 50)` | Ellipsoidal height grid `(h_min, h_max, interval)` in meters, only for `"height"`. `None` values are auto-determined |
-| `tcwv_humidity_correction` | bool | `True` | Correct the humidity between pressure levels with `tcwv` (see [Humidity Correction](#humidity-correction)). Not applied without single-level data |
+| `nwm_pressure_level_path` | str / Path | required | Path to the NWM pressure-level data file |
+| `nwm_single_level_path` | str / Path | `None` | Path to the NWM single-level data file, used for the humidity correction. Not needed if the file of `nwm_pressure_level_path` contains these variables |
+| `location` | DataFrame | `None` | Locations at which ZTD is computed, with the columns `site` (name), `lat` (latitude, deg), `lon` (longitude, deg) and `alt` (ellipsoidal height, m). If `None`, computes the vertical ZTD profile at each NWM grid point |
+| `output_mode` | str | `"point"` | Output: `"point"` gives ZTD at the given height, `"vertical_profile"` gives the vertical ZTD profile (see [run()](#run)) |
 | `horizontal_interpolation_method` | str | `"linear"` | Method passed to `scipy.interpolate.RegularGridInterpolator` |
-| `interp_to_site` | bool | `True` | `True`: output station ZTD. `False`: output full vertical profile |
+| `egm_type` | str | `"egm96-5"` | Geoid model: `"egm96-5"` or `"egm2008-1"` |
+| `tcwv_humidity_correction` | bool | `True` | Correct the humidity between pressure levels with `tcwv` (see [Humidity Correction](#humidity-correction)). Not applied without single-level data |
+| `resample_p` | float | `0.05` | Maximum spacing in $\ln p$ of the levels inserted between the pressure levels to correct the humidity. 0.05 is about 400 m (see [Humidity Correction](#humidity-correction)) |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | Refractivity formula: `"aparicio2026"`, `"rueger2002"`, or custom constants `(k1, k2, k3)` (see [Atmospheric Refractivity](#atmospheric-refractivity)) |
+| `integration_method` | str | `"pressure"` | Integration of ZTD: `"pressure"` integrates over pressure on the pressure levels; `"height"` first interpolates to equally spaced heights, then integrates over height (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
+| `resample_h` | tuple | `(None, None, 50)` | Height grid used with `integration_method="height"`: lowest height, highest height and interval (m). If the lowest or highest height is `None`, it is determined from the data (see [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation)) |
 | `n_jobs` | int | `-1` | Number of parallel threads. `-1` uses all CPUs |
 | `time_batch_size` | int / None | `None` | If set, splits the time dimension into batches of this size to reduce peak memory |
 | `progress_mode` | str | `"rich"` | Progress display: `"rich"` (spinners) or `"simple"` (logger.info) |
 
 ### run()
 
-Execute the ZTD computation pipeline.
+Execute the ZTD computation pipeline. Returns a `DataFrame`, whose content depends on the parameter `output_mode`. Raises `ValueError` if the result contains NaN values.
 
-**Returns** a `DataFrame` with columns:
+#### ZTD at given locations
+
+With `output_mode="point"` (default), returns ZTD at the given latitude, longitude and height:
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `time` | datetime64 | Timestamp |
-| `site` | str | Station identifier |
+| `site` | str | Name of the location |
 | `ztd` | float | Zenith tropospheric delay (mm) |
 
-When `interp_to_site=False`, an additional `h` column (height in meters) is included.
+#### Vertical ZTD profile
 
-For ensemble products (e.g., EDA with multiple members), the output includes an additional `number` column identifying each ensemble member. 
+With `output_mode="vertical_profile"`, returns ZTD at all height levels at the given latitude and longitude:
 
-**Raises** `ValueError` if the final result contains NaN values.
+| Column | Type | Description |
+|--------|------|-------------|
+| `time` | datetime64 | Timestamp |
+| `site` | str | Name of the location |
+| `h` | float | Ellipsoidal height of the level (m) |
+| `ztd` | float | Zenith tropospheric delay at this level (mm) |
+
+#### Ensemble products
+
+For data with several ensemble members (e.g., ENS, EDA), an additional `number` column gives the number of the ensemble member.
 
 ---
 
@@ -91,10 +104,10 @@ The computation steps and the corresponding parameters, with their default setti
 | 2 | [Height system conversion](#height-system-conversion): geopotential to ellipsoidal height | `egm_type="egm96-5"` |
 | 3 | [Water vapor pressure](#water-vapor-pressure) | - |
 | 4 | [Humidity correction](#humidity-correction) between the pressure levels with total column water vapor | `tcwv_humidity_correction=True` |
-| 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `vertical_coordinate="height"` |
+| 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `integration_method="height"` |
 | 6 | [Atmospheric refractivity](#atmospheric-refractivity) | `refractive_index_constants="aparicio2026"` |
-| 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `vertical_coordinate="pressure"` |
-| 8 | [ZTD vertical interpolation and extrapolation](#ztd-vertical-interpolation-and-extrapolation) to the station altitude | `interp_to_site=True` |
+| 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `integration_method="pressure"` |
+| 8 | [ZTD vertical interpolation and extrapolation](#ztd-vertical-interpolation-and-extrapolation) to the given height | `output_mode="point"` |
 
 ### Height System Conversion
 
@@ -165,7 +178,7 @@ ZTD is most accurate when computed from model-level data. These data are large, 
 
 This step is applied with `tcwv_humidity_correction=True` (default) if `sp` and `tcwv` are provided.
 
-**Step 1**: Insert levels between the pressure levels to represent the humidity between them. The spacing in $\ln p$ is at most 0.05 (about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
+**Step 1**: Insert levels between the pressure levels to represent the humidity between them. The spacing in $\ln p$ is at most `resample_p` (default 0.05, about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
 
 **Step 2**: Adjust the humidity at the inserted levels so that total water vapor equals `tcwv`. The humidity at the original levels is given by the model and is kept. The adjusted humidity is:
 
@@ -210,7 +223,7 @@ The table gives the RMS error of ZTD at about 3000 stations in Europe for 7 epoc
 
 ### Meteorological Parameter Extrapolation
 
-When `vertical_coordinate="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$. The lowest height, highest height and spacing of the grid are set by `resample_h=(h_min, h_max, interval)`.
+When `integration_method="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$. The lowest height, highest height and spacing of the grid are set by `resample_h=(h_min, h_max, interval)`.
 
 **Interpolation** ($h_k \ge h_{bottom}$):
 
@@ -348,7 +361,7 @@ Used with `refractive_index_constants=(k1, k2, k3)`. The formula is that of Rueg
 ```python
 # Example: Bevis et al. (1994) constants (k1, k2, k3)
 custom = (77.60, 70.40, 373900.0)
-zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
+zg = ZTDNWMGenerator(nwm_pressure_level_path="data.nc", location=loc, refractive_index_constants=custom)
 ```
 
 ### Numerical Integration and Boundary Conditions
@@ -359,18 +372,18 @@ $$
 \text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
-The integration is set by the parameter `vertical_coordinate`:
+The integration is set by the parameter `integration_method`:
 
 | Setting | Integration |
 |---------|-------------|
-| `vertical_coordinate="pressure"` (default) | [Integration over pressure](#integration-over-pressure) |
-| `vertical_coordinate="height"` | [Integration over height](#integration-over-height) |
+| `integration_method="pressure"` (default) | [Integration over pressure](#integration-over-pressure) |
+| `integration_method="height"` | [Integration over height](#integration-over-height) |
 
-If pressure levels below the surface have missing values, `vertical_coordinate="height"` is required.
+If pressure levels below the surface have missing values, `integration_method="height"` is required.
 
 #### Integration over pressure
 
-Used with `vertical_coordinate="pressure"` (default). The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral over height to an integral over pressure:
+Used with `integration_method="pressure"` (default). The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral over height to an integral over pressure:
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
@@ -396,7 +409,7 @@ $$
 
 #### Integration over height
 
-Used with `vertical_coordinate="height"`. Meteorological parameters are [resampled to a uniform ellipsoidal height grid](#meteorological-parameter-extrapolation), and then integrated over height with Simpson's rule.
+Used with `integration_method="height"`. Meteorological parameters are [resampled to a uniform ellipsoidal height grid](#meteorological-parameter-extrapolation), and then integrated over height with Simpson's rule.
 
 #### Delay above the top level
 
@@ -410,7 +423,7 @@ where $p$ is pressure (hPa), $\varphi$ is latitude (rad), and $h$ is ellipsoidal
 
 ### ZTD Vertical Interpolation and Extrapolation
 
-After numerical integration, a three-dimensional ZTD field is available at all station coordinates and height levels. When `interp_to_site=True`, ZTD is interpolated or extrapolated to exact station altitudes.
+Numerical integration gives ZTD at all height levels for the given latitude and longitude, i.e. the vertical ZTD profile. With `output_mode="point"` (default), ZTD is then interpolated or extrapolated to the given height.
 
 **Interpolation** (station within model grid, $h_{site} \ge h_{bottom}$):
 
