@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from scipy.integrate import quad
+from scipy.integrate import quad, trapezoid
 
 from trop_nwm.ztd_nwm import (
     _G0,
@@ -36,7 +36,7 @@ def moist_column(p, moist_layer=0.0):
     layers = 0.5 * (tv[1:] + tv[:-1]) * _RD * np.log(fine[:-1] / fine[1:])
     z = np.concatenate([[0.0], np.cumsum(layers)])
     above = fine <= SP / 100
-    tcwv = -np.trapezoid(q[above], fine[above]) * 100 / _G0
+    tcwv = -trapezoid(q[above], fine[above]) * 100 / _G0
 
     def pick(v):
         return np.interp(-np.log(p), -np.log(fine), v)
@@ -115,7 +115,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         p = profile.pressure_level.values
         fine = np.linspace(p[0], SP / 100, 200_000)
         q = np.exp(np.interp(np.log(fine), np.log(p), np.log(profile.q.values)))
-        column = np.trapezoid(q, fine) * 100 / _G0
+        column = trapezoid(q, fine) * 100 / _G0
         self.assertAlmostEqual(column, moist_column(COARSE, 1.0)[3], delta=0.02)
 
     def test_automatic_options(self):
@@ -180,6 +180,13 @@ class VerticalIntegrationTests(unittest.TestCase):
         for var in ("sp", "tcwv"):
             fields[var].attrs.update(packing, GRIB_typeOfLevel="surface", GRIB_shortName=var)
         to_grib(levels, grib, mode="wb")
+        # Pressure levels only: sp and tcwv are absent, not an error
+        without_surface = self.generator(grib)
+        np.testing.assert_allclose(
+            without_surface.run().ztd, self.generator(path).run().ztd, atol=0.02
+        )
+        self.assertFalse(without_surface._constrain_tcwv)
+
         to_grib(fields, grib, mode="ab")
         expected = self.generator(path, surface_path=surface).run().ztd
         actual = self.generator(grib).run().ztd
@@ -278,7 +285,7 @@ class ColumnWaterVaporTests(unittest.TestCase):
     def adjust(self, factor, p_s=1000.0, t=None):
         fine = np.geomspace(100.0, min(p_s, 1000.0), 100_000)
         q = np.exp(np.interp(np.log(fine), np.log(self.p), np.log(self.q)))
-        column = np.trapezoid(q, fine) * 100 / _G0 + max(p_s - 1000.0, 0) * self.q[-1] * 100 / _G0
+        column = trapezoid(q, fine) * 100 / _G0 + max(p_s - 1000.0, 0) * self.q[-1] * 100 / _G0
         t = self.t if t is None else t
         return ZTDNWMGenerator._match_column_water_vapor(
             self.p, t[None], self.q[None], self.node, np.array([p_s]), np.array([column * factor])
