@@ -328,10 +328,16 @@ class RefractivityTests(unittest.TestCase):
         default = np.add(*calculate_refractivity(p, e, t))
         aparicio = np.add(*calculate_refractivity(p, e, t, "aparicio2026"))
         rueger = np.add(*calculate_refractivity(p, e, t, "rueger2002"))
-        constants = np.add(*calculate_refractivity(p, e, t, (77.689, 71.2952, 375463.0)))
         np.testing.assert_array_equal(default, aparicio)
-        np.testing.assert_array_equal(rueger, constants)
         np.testing.assert_allclose(aparicio, rueger, rtol=3e-3)
+
+    def test_rueger2002_is_corrected_for_compressibility(self):
+        """k1 Z_d, with Z_d checked against the CIPM-2007 equation (Picard et al., 2008)."""
+        p, t = 101325.0, 273.15
+        z_d = 1 - p / t * 1.58123e-6 + (p / t) ** 2 * 1.83e-11
+        corrected, _ = calculate_refractivity(p / 100, 0.0, t, "rueger2002")
+        published, _ = calculate_refractivity(p / 100, 0.0, t, (77.689, 71.2952, 375463.0))
+        self.assertAlmostEqual(corrected / published, z_d, delta=1e-5)
 
     def test_dry_air_coefficient_follows_from_laboratory_polarizabilities(self):
         """Schmidt and Moldover (2003) values for N2, O2, Ar and CO2 give the dry-air term."""

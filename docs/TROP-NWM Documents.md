@@ -88,7 +88,7 @@ zg = ZTDNWMGenerator(
     location=loc,
     integration_method="simpson",
     resample_p=None,
-    refractive_index_constants="rueger2002",
+    refractive_index_constants=(77.689, 71.2952, 375463.0),
 )
 ```
 
@@ -238,11 +238,13 @@ $$
 
 where $\rho_m$ is the moist air density. Densities are in kg/m^3, $e$ and $p$ in Pa.
 
-**`"rueger2002"` or custom constants `(k1, k2, k3)`**:
+**`"rueger2002"`** (Rueger, 2002): computed from pressure and temperature.
 
 $$
-N_h = k_1 R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 \frac{R_d}{R_v}
+N_h = k_1 Z_d R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
 $$
+
+where $Z_d$ is the compressibility factor of dry air at 273.15 K and 1013.25 hPa. $k_1$ was measured in real air, whose density is $1 / Z_d$ times that of an ideal gas at the same temperature and pressure. The integration uses the ideal gas density, so $k_1$ is multiplied by $Z_d$ to be consistent with it. Without this correction ZTD would be about 1.3 mm too large.
 
 | Constant | Value | Unit | Source |
 |----------|-------|------|--------|
@@ -251,8 +253,11 @@ $$
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
 | $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
 | $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+| $Z_d$ | 1 / 1.000588 | - | Thayer (1974) |
 
-Rueger (2002) is not the default because $k_1$ was measured in real air, which is inconsistent with the ideal gas density used here, and because it is based on older laboratory data. Together these make $N_h$ about 0.16% and ZTD about 3 mm too large.
+With this correction, ZTD from Rueger (2002) is still about 1.5 mm larger than with the default formula, because the two are based on different laboratory data.
+
+**Custom constants `(k1, k2, k3)`**: same formula as `"rueger2002"`, but without the correction for compressibility, i.e. $Z_d = 1$.
 
 ```python
 # Example: Bevis et al. (1994) constants (k1, k2, k3)
@@ -388,4 +393,5 @@ $$
 - Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6).
+- Thayer, G. D. (1974). An improved equation for the radio refractive index of air. *Radio Science*, 9(10), 803-807.
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.

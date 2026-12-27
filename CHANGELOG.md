@@ -10,19 +10,20 @@ zg = ZTDNWMGenerator(
     location=location,
     integration_method="simpson",
     resample_p=None,
-    refractive_index_constants="rueger2002",
+    refractive_index_constants=(77.689, 71.2952, 375463.0),
 )
 ```
 
 ### Changed
 
 - ZTD is integrated over pressure, with the wet part exponential between levels (`integration_method="auto"`). `"simpson"` selects the previous integration over height.
-- The default refractivity formula is Aparicio (2026) instead of Rueger (2002). ZTD is about 3 mm smaller. `refractive_index_constants="rueger2002"` selects the previous constants.
+- The default refractivity formula is Aparicio (2026) instead of Rueger (2002). ZTD is about 3 mm smaller. The previous constants `(77.689, 71.2952, 375463.0)` can still be passed.
 - Incomplete profiles raise an error that explains the cause.
 
 ### Added
 
 - Surface pressure (`sp`) and total column water vapor (`tcwv`) are used, where available, to correct the humidity between pressure levels (`constrain_tcwv`, `surface_path`, `resample_p`).
+- `refractive_index_constants="rueger2002"` selects Rueger (2002) with `k1` corrected for the compressibility of dry air. ZTD is about 1.3 mm smaller than with the uncorrected constants.
 - GRIB files that mix pressure levels, surface fields and ensemble members can be read directly.
 
 `vertical_level="h"` with `resample_h` is available as before; only its default refractivity formula has changed.

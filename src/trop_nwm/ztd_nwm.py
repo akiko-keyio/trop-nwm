@@ -42,7 +42,12 @@ _RV = 461.5250  # J/(kg·K), water vapor gas constant
 #   Aparicio, J. M. (2026). Atmospheric Measurement Techniques, 19, 5135.
 #   Rueger, J. M. (2002). Proceedings of the FIG XXII International Congress.
 _APARICIO2026 = "aparicio2026"
-_NAMED_CONSTANTS = {"rueger2002": (77.689, 71.2952, 375463.0)}  # (k1, k2, k3)
+_RUEGER2002 = "rueger2002"
+_K1, _K2, _K3 = 77.689, 71.2952, 375463.0  # K/hPa, K/hPa, K²/hPa, Rueger (2002)
+
+# Compressibility of dry air at 273.15 K and 1013.25 hPa, where k1 is defined
+#   Thayer, G. D. (1974). Radio Science, 9, 803.
+_ZD = 1 / 1.000588
 
 # Scalar level coordinates added by cfgrib
 _GRIB_LEVEL_TYPES = (
@@ -197,8 +202,9 @@ def calculate_refractivity(
     t : array or float
         Temperature (K)
     refractive_index_constants : tuple or str, default "aparicio2026"
-        "aparicio2026" (density formulation), "rueger2002", or refractive index constants
-        (k1, k2, k3) with units (K/hPa, K/hPa, K²/hPa).
+        "aparicio2026" (density formulation), "rueger2002" (k1 corrected for the
+        compressibility of dry air), or refractive index constants (k1, k2, k3) with
+        units (K/hPa, K/hPa, K²/hPa), which are used without correction.
 
     Returns
     -------
@@ -207,15 +213,16 @@ def calculate_refractivity(
     n_w : array or float
         Non-hydrostatic (Wet) refractivity (dimensionless N-units)
     """
-    if isinstance(refractive_index_constants, str):
-        if refractive_index_constants in _NAMED_CONSTANTS:
-            constants = _NAMED_CONSTANTS[refractive_index_constants]
-            return calculate_refractivity(p, e, t, constants)
-        if refractive_index_constants != _APARICIO2026:
-            raise ValueError(
-                f"Unknown refractivity formula '{refractive_index_constants}', expected "
-                f"'{_APARICIO2026}', {', '.join(map(repr, _NAMED_CONSTANTS))} or a tuple (k1, k2, k3)"
-            )
+    if isinstance(refractive_index_constants, str) and refractive_index_constants not in (
+        _APARICIO2026,
+        _RUEGER2002,
+    ):
+        raise ValueError(
+            f"Unknown refractivity formula '{refractive_index_constants}', expected "
+            f"'{_APARICIO2026}', '{_RUEGER2002}' or a tuple (k1, k2, k3)"
+        )
+
+    if refractive_index_constants == _APARICIO2026:
         rho_d = 100.0 * (p - e) / (_RD * t)  # Dry air density (kg/m³)
         rho_w = 100.0 * e / (_RV * t)  # Water vapor density (kg/m³)
         tau = 273.15 / t - 1.0
@@ -228,7 +235,13 @@ def calculate_refractivity(
         n_w = (a_w - a_d) * rho_w * second_order
         return n_h, n_w
 
-    k1, k2, k3 = refractive_index_constants
+    if refractive_index_constants == _RUEGER2002:
+        # k1 was measured in real air, with density p_d / (Z_d R_d T). The density used in
+        # the integration is that of an ideal gas, p_d / (R_d T). The refractivity per unit
+        # density is therefore k1 Z_d R_d.
+        k1, k2, k3 = _K1 * _ZD, _K2, _K3
+    else:
+        k1, k2, k3 = refractive_index_constants
     p_d = p - e  # Dry air pressure
     k2_prime = k2 - k1 * _RD / _RV
 
@@ -348,7 +361,8 @@ class ZTDNWMGenerator:
             If False, return ZTD on the vertical grid.
         refractive_index_constants : tuple or str, default "aparicio2026"
             Refractivity formula: "aparicio2026" (density formulation of Aparicio, 2026),
-            "rueger2002" (constants of Rüeger, 2002), or custom constants (k1, k2, k3).
+            "rueger2002" (Rüeger, 2002, corrected for the compressibility of dry air),
+            or custom constants (k1, k2, k3).
         progress_mode : str, default "rich"
             Progress display mode. Options: "rich" (fancy progress bars) or "simple" (logger.info).
             Use "simple" to avoid conflicts with other frameworks that use rich.
