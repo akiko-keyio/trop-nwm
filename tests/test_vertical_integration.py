@@ -15,6 +15,7 @@ from trop_nwm.ztd_nwm import (
     _RV,
     ZTDNWMGenerator,
     calculate_refractivity,
+    dry_air_compressibility,
     geopotential_to_orthometric,
     normal_gravity,
     saturation_specific_humidity,
@@ -332,12 +333,13 @@ class RefractivityTests(unittest.TestCase):
         np.testing.assert_allclose(aparicio, rueger, rtol=3e-3)
 
     def test_rueger2002_is_corrected_for_compressibility(self):
-        """k1 Z_d, with Z_d checked against the CIPM-2007 equation (Picard et al., 2008)."""
+        """k1 Z_d, with Z_d of Owens (1967) checked against CIPM-2007 (Picard et al., 2008)."""
         p, t = 101325.0, 273.15
         z_d = 1 - p / t * 1.58123e-6 + (p / t) ** 2 * 1.83e-11
         corrected, _ = calculate_refractivity(p / 100, 0.0, t, "rueger2002")
         published, _ = calculate_refractivity(p / 100, 0.0, t, (77.689, 71.2952, 375463.0))
         self.assertAlmostEqual(corrected / published, z_d, delta=1e-5)
+        self.assertAlmostEqual(dry_air_compressibility(p / 100, t), 1 / 1.000588, delta=1e-6)
 
     def test_dry_air_coefficient_follows_from_laboratory_polarizabilities(self):
         """Schmidt and Moldover (2003) values for N2, O2, Ar and CO2 give the dry-air term."""

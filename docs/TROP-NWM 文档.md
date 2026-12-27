@@ -244,7 +244,15 @@ $$
 N_h = k_1 Z_d R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
 $$
 
-其中 $Z_d$ 为干空气在 273.15 K、1013.25 hPa 下的压缩因子。 $k_1$ 在真实空气中测得，同温同压下真实空气的密度是理想气体的 $1 / Z_d$ 倍；而积分使用理想气体密度，因此将 $k_1$ 乘以 $Z_d$，使两者一致。不作此修正，ZTD 会偏大约 1.3 mm。
+其中 $Z_d$ 为干空气的压缩因子，即同温同压下理想气体密度与真实空气密度之比（Owens, 1967；Kleijer, 2004）：
+
+$$
+Z_d^{-1} = 1 + p_d \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+式中 $p_d$ 的单位为 hPa， $T$ 的单位为 K。
+
+$k_1$ 对应真实空气的密度，而积分使用理想气体密度，因此将 $k_1$ 乘以 $Z_d$，使两者一致。 $Z_d$ 按 $k_1$ 对应的标准状态（273.15 K、1013.25 hPa）计算，即 $Z_d = 1 / 1.000588$（Healy, 2009）。不作此修正，ZTD 会偏大约 1.3 mm。
 
 | 常数 | 值 | 单位 | 来源 |
 |------|------|------|------|
@@ -253,7 +261,6 @@ $$
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
 | $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
 | $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
-| $Z_d$ | 1 / 1.000588 | - | Thayer (1974) |
 
 修正后，Rueger (2002) 的 ZTD 仍比默认公式约大 1.5 mm，因为两者依据的实验数据不同。
 
@@ -392,5 +399,7 @@ $$
 - Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6).
-- Thayer, G. D. (1974). An improved equation for the radio refractive index of air. *Radio Science*, 9(10), 803-807.
+- Owens, J. C. (1967). Optical refractive index of air: Dependence on pressure, temperature and composition. *Applied Optics*, 6(1), 51-59.
+- Kleijer, F. (2004). *Troposphere modeling and filtering for precise GPS leveling*. Publications on Geodesy 56, Netherlands Geodetic Commission. https://doi.org/10.54419/qz77xn
+- Healy, S. (2009). *Refractivity coefficients used in the assimilation of GPS radio occultation measurements*. GRAS SAF Report 09.
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.

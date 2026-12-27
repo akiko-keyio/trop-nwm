@@ -45,9 +45,9 @@ _APARICIO2026 = "aparicio2026"
 _RUEGER2002 = "rueger2002"
 _K1, _K2, _K3 = 77.689, 71.2952, 375463.0  # K/hPa, K/hPa, K²/hPa, Rueger (2002)
 
-# Compressibility of dry air at 273.15 K and 1013.25 hPa, where k1 is defined
-#   Thayer, G. D. (1974). Radio Science, 9, 803.
-_ZD = 1 / 1.000588
+# Standard state, to which k1 refers
+_T0 = 273.15  # K
+_P0 = 1013.25  # hPa
 
 # Scalar level coordinates added by cfgrib
 _GRIB_LEVEL_TYPES = (
@@ -57,7 +57,7 @@ _GRIB_LEVEL_TYPES = (
 )
 
 # Automatic options
-_COARSE_STEP = 75.0  # hPa, larger steps below the 100 hPa level cause a hint to provide tcwv
+_COARSE_STEP = 75.0  # hPa, larger steps below the 100 hPa level only cause a hint to provide tcwv
 _AUTO_RESAMPLE_P = 0.05  # maximum spacing in ln(p) of the inserted levels
 
 
@@ -182,6 +182,15 @@ def extrapolate_met_parameters(
     return p_site, t_site, e_site
 
 
+def dry_air_compressibility(p_d, t):
+    """Compressibility factor Z_d of dry air, for p_d in hPa and t in K.
+
+    Z_d is the density of an ideal gas divided by the density of real air.
+    Owens (1967), as given by Kleijer (2004), Eq. 4.31.
+    """
+    return 1.0 / (1.0 + p_d * (57.90e-8 - 9.4581e-4 / t + 0.25844 / t**2))
+
+
 def calculate_refractivity(
     p: np.ndarray | float,
     e: np.ndarray | float,
@@ -225,7 +234,8 @@ def calculate_refractivity(
     if refractive_index_constants == _APARICIO2026:
         rho_d = 100.0 * (p - e) / (_RD * t)  # Dry air density (kg/m³)
         rho_w = 100.0 * e / (_RV * t)  # Water vapor density (kg/m³)
-        tau = 273.15 / t - 1.0
+        # Coefficients A_d and A_w (m³/kg) of Aparicio (2026)
+        tau = _T0 / t - 1.0
         a_d = 222.662 + 0.097 * tau
         a_w = 6703.5 + 6393.5 * tau
         n_0 = a_d * rho_d + a_w * rho_w
@@ -236,10 +246,10 @@ def calculate_refractivity(
         return n_h, n_w
 
     if refractive_index_constants == _RUEGER2002:
-        # k1 was measured in real air, with density p_d / (Z_d R_d T). The density used in
-        # the integration is that of an ideal gas, p_d / (R_d T). The refractivity per unit
-        # density is therefore k1 Z_d R_d.
-        k1, k2, k3 = _K1 * _ZD, _K2, _K3
+        # k1 refers to real air, with density p_d / (Z_d R_d T). The density used in the
+        # integration is that of an ideal gas, p_d / (R_d T). The refractivity per unit
+        # density is therefore k1 Z_d R_d, with Z_d at the standard state.
+        k1, k2, k3 = _K1 * dry_air_compressibility(_P0, _T0), _K2, _K3
     else:
         k1, k2, k3 = refractive_index_constants
     p_d = p - e  # Dry air pressure
@@ -773,6 +783,7 @@ class ZTDNWMGenerator:
         if self._constrain_tcwv:
             sp, tcwv = (ds[v].transpose(*dims[:-1]).values for v in ("sp", "tcwv"))
             q, residual = self._match_column_water_vapor(p, t, q, node, sp / 100.0, tcwv)
+            # Tolerance in kg/m², only used for the warning
             unmatched = np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv)
             if unmatched > 0.01:
                 logger.warning(

@@ -244,7 +244,15 @@ $$
 N_h = k_1 Z_d R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
 $$
 
-where $Z_d$ is the compressibility factor of dry air at 273.15 K and 1013.25 hPa. $k_1$ was measured in real air, whose density is $1 / Z_d$ times that of an ideal gas at the same temperature and pressure. The integration uses the ideal gas density, so $k_1$ is multiplied by $Z_d$ to be consistent with it. Without this correction ZTD would be about 1.3 mm too large.
+where $Z_d$ is the compressibility factor of dry air, i.e. the density of an ideal gas divided by the density of real air at the same temperature and pressure (Owens, 1967; Kleijer, 2004):
+
+$$
+Z_d^{-1} = 1 + p_d \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+where $p_d$ is in hPa and $T$ in K.
+
+$k_1$ refers to the density of real air, whereas the integration uses the ideal gas density, so $k_1$ is multiplied by $Z_d$ to be consistent with it. $Z_d$ is evaluated at the standard state to which $k_1$ refers (273.15 K, 1013.25 hPa), which gives $Z_d = 1 / 1.000588$ (Healy, 2009). Without this correction ZTD would be about 1.3 mm too large.
 
 | Constant | Value | Unit | Source |
 |----------|-------|------|--------|
@@ -253,7 +261,6 @@ where $Z_d$ is the compressibility factor of dry air at 273.15 K and 1013.25 hPa
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
 | $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
 | $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
-| $Z_d$ | 1 / 1.000588 | - | Thayer (1974) |
 
 With this correction, ZTD from Rueger (2002) is still about 1.5 mm larger than with the default formula, because the two are based on different laboratory data.
 
@@ -393,5 +400,7 @@ $$
 - Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6).
-- Thayer, G. D. (1974). An improved equation for the radio refractive index of air. *Radio Science*, 9(10), 803-807.
+- Owens, J. C. (1967). Optical refractive index of air: Dependence on pressure, temperature and composition. *Applied Optics*, 6(1), 51-59.
+- Kleijer, F. (2004). *Troposphere modeling and filtering for precise GPS leveling*. Publications on Geodesy 56, Netherlands Geodetic Commission. https://doi.org/10.54419/qz77xn
+- Healy, S. (2009). *Refractivity coefficients used in the assimilation of GPS radio occultation measurements*. GRAS SAF Report 09.
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.
