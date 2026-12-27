@@ -36,7 +36,7 @@ ZTDNWMGenerator(
     tcwv_humidity_correction=True,
     resample_p=0.05,
     refractive_index_constants="aparicio2026",
-    integration_method="pressure",
+    integration_level="pressure",
     resample_h=(None, None, 50),
     n_jobs=-1,
     time_batch_size=None,
@@ -57,8 +57,8 @@ ZTDNWMGenerator(
 | `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正气压层之间的比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
 | `resample_p` | float | `0.05` | 修正比湿时，在气压层之间插入新层的最大 $\ln p$ 间隔，0.05 约合高度 400 m（详见[比湿修正](#比湿修正)） |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（详见[大气折射率](#大气折射率)） |
-| `integration_method` | str | `"pressure"` | ZTD 的积分方法：`"pressure"` 直接在气压层上对气压积分；`"height"` 先插值到等间距高度，再对高度积分（详见[数值积分与边界条件](#数值积分与边界条件)） |
-| `resample_h` | tuple | `(None, None, 50)` | 设置 `integration_method="height"` 时使用的高度网格，依次为最低高度、最高高度和间隔（m）。最低或最高高度为 `None` 时由数据自动确定（详见[气象参数垂直插值和外推](#气象参数垂直插值和外推)） |
+| `integration_level` | str | `"pressure"` | 数值积分所用的垂直层：`"pressure"` 为气压层，`"height"` 为等间距高度层（详见[数值积分与边界条件](#数值积分与边界条件)） |
+| `resample_h` | tuple | `(None, None, 50)` | 设置 `integration_level="height"` 时使用的高度网格，依次为最低高度、最高高度和间隔（m）。最低或最高高度为 `None` 时由数据自动确定（详见[气象参数垂直插值和外推](#气象参数垂直插值和外推)） |
 | `n_jobs` | int | `-1` | 并行线程数，`-1` 使用全部 CPU |
 | `time_batch_size` | int / None | `None` | 设置后按此大小分批处理时间维度，降低内存峰值 |
 | `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（动态显示）或 `"simple"`（日志输出） |
@@ -104,9 +104,9 @@ ZTDNWMGenerator(
 | 2 | [高程系统转换](#高程系统转换)：将位势转换为椭球高 | `egm_type="egm96-5"` |
 | 3 | [水汽压计算](#水汽压计算) | - |
 | 4 | [比湿修正](#比湿修正)：用整层水汽总量修正气压层之间的比湿 | `tcwv_humidity_correction=True` |
-| 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `integration_method="height"` |
+| 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `integration_level="height"` |
 | 6 | [大气折射率](#大气折射率) | `refractive_index_constants="aparicio2026"` |
-| 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `integration_method="pressure"` |
+| 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `integration_level="pressure"` |
 | 8 | [对流层延迟垂直插值与外推](#对流层延迟垂直插值与外推)：将 ZTD 插值到给定高程 | `output_mode="point"` |
 
 ### 高程系统转换
@@ -223,7 +223,7 @@ $$
 
 ### 气象参数垂直插值和外推
 
-设置 `integration_method="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$，网格的最低、最高高度和间隔由 `resample_h=(h_min, h_max, interval)` 设置。
+设置 `integration_level="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$，网格的最低、最高高度和间隔由 `resample_h=(h_min, h_max, interval)` 设置。
 
 **插值**（ $h_k \ge h_{bottom}$）：
 
@@ -372,18 +372,18 @@ $$
 \text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
-积分方法通过参数 `integration_method` 设置：
+数值积分在哪种垂直层上进行，由参数 `integration_level` 设置：
 
 | 设置 | 积分方法 |
 |------|------|
-| `integration_method="pressure"`（默认） | [对气压积分](#对气压积分) |
-| `integration_method="height"` | [对高度积分](#对高度积分) |
+| `integration_level="pressure"`（默认） | [对气压积分](#对气压积分) |
+| `integration_level="height"` | [对高度积分](#对高度积分) |
 
-地面以下的气压层为缺测值时，须设置 `integration_method="height"`。
+部分产品（如 MERRA-2）将低于地面的气压层设为缺测值（NaN）。此时程序给出警告，并按[气象参数垂直插值和外推](#气象参数垂直插值和外推)中的外推方法，由最低的有效气压层补齐这些层。
 
 #### 对气压积分
 
-设置 `integration_method="pressure"`（默认）时使用。静力平衡方程 $dh = -dp / (\rho_m g)$ 将对高度的积分转换为对气压的积分：
+设置 `integration_level="pressure"`（默认）时使用。静力平衡方程 $dh = -dp / (\rho_m g)$ 将对高度的积分转换为对气压的积分：
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
@@ -409,7 +409,7 @@ $$
 
 #### 对高度积分
 
-设置 `integration_method="height"` 时使用。先将气象参数[重采样到等间距椭球高网格](#气象参数垂直插值和外推)，再用 Simpson 法对高度积分。
+设置 `integration_level="height"` 时使用。先将气象参数[重采样到等间距椭球高网格](#气象参数垂直插值和外推)，再用 Simpson 法对高度积分。
 
 #### 顶层以上的延迟
 

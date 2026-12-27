@@ -36,7 +36,7 @@ ZTDNWMGenerator(
     tcwv_humidity_correction=True,
     resample_p=0.05,
     refractive_index_constants="aparicio2026",
-    integration_method="pressure",
+    integration_level="pressure",
     resample_h=(None, None, 50),
     n_jobs=-1,
     time_batch_size=None,
@@ -57,8 +57,8 @@ ZTDNWMGenerator(
 | `tcwv_humidity_correction` | bool | `True` | Correct the humidity between pressure levels with `tcwv` (see [Humidity Correction](#humidity-correction)). Not applied without single-level data |
 | `resample_p` | float | `0.05` | Maximum spacing in $\ln p$ of the levels inserted between the pressure levels to correct the humidity. 0.05 is about 400 m (see [Humidity Correction](#humidity-correction)) |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | Refractivity formula: `"aparicio2026"`, `"rueger2002"`, or custom constants `(k1, k2, k3)` (see [Atmospheric Refractivity](#atmospheric-refractivity)) |
-| `integration_method` | str | `"pressure"` | Integration of ZTD: `"pressure"` integrates over pressure on the pressure levels; `"height"` first interpolates to equally spaced heights, then integrates over height (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
-| `resample_h` | tuple | `(None, None, 50)` | Height grid used with `integration_method="height"`: lowest height, highest height and interval (m). If the lowest or highest height is `None`, it is determined from the data (see [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation)) |
+| `integration_level` | str | `"pressure"` | Vertical levels of the numerical integration: `"pressure"` for pressure levels, `"height"` for equally spaced heights (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
+| `resample_h` | tuple | `(None, None, 50)` | Height grid used with `integration_level="height"`: lowest height, highest height and interval (m). If the lowest or highest height is `None`, it is determined from the data (see [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation)) |
 | `n_jobs` | int | `-1` | Number of parallel threads. `-1` uses all CPUs |
 | `time_batch_size` | int / None | `None` | If set, splits the time dimension into batches of this size to reduce peak memory |
 | `progress_mode` | str | `"rich"` | Progress display: `"rich"` (spinners) or `"simple"` (logger.info) |
@@ -104,9 +104,9 @@ The computation steps and the corresponding parameters, with their default setti
 | 2 | [Height system conversion](#height-system-conversion): geopotential to ellipsoidal height | `egm_type="egm96-5"` |
 | 3 | [Water vapor pressure](#water-vapor-pressure) | - |
 | 4 | [Humidity correction](#humidity-correction) between the pressure levels with total column water vapor | `tcwv_humidity_correction=True` |
-| 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `integration_method="height"` |
+| 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `integration_level="height"` |
 | 6 | [Atmospheric refractivity](#atmospheric-refractivity) | `refractive_index_constants="aparicio2026"` |
-| 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `integration_method="pressure"` |
+| 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `integration_level="pressure"` |
 | 8 | [ZTD vertical interpolation and extrapolation](#ztd-vertical-interpolation-and-extrapolation) to the given height | `output_mode="point"` |
 
 ### Height System Conversion
@@ -223,7 +223,7 @@ The table gives the RMS error of ZTD at about 3000 stations in Europe for 7 epoc
 
 ### Meteorological Parameter Extrapolation
 
-When `integration_method="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$. The lowest height, highest height and spacing of the grid are set by `resample_h=(h_min, h_max, interval)`.
+When `integration_level="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$. The lowest height, highest height and spacing of the grid are set by `resample_h=(h_min, h_max, interval)`.
 
 **Interpolation** ($h_k \ge h_{bottom}$):
 
@@ -372,18 +372,18 @@ $$
 \text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
-The integration is set by the parameter `integration_method`:
+The parameter `integration_level` sets the vertical levels on which ZTD is integrated:
 
 | Setting | Integration |
 |---------|-------------|
-| `integration_method="pressure"` (default) | [Integration over pressure](#integration-over-pressure) |
-| `integration_method="height"` | [Integration over height](#integration-over-height) |
+| `integration_level="pressure"` (default) | [Integration over pressure](#integration-over-pressure) |
+| `integration_level="height"` | [Integration over height](#integration-over-height) |
 
-If pressure levels below the surface have missing values, `integration_method="height"` is required.
+Some products (e.g., MERRA-2) have missing values (NaN) at pressure levels below the surface. In this case a warning is given, and these levels are extrapolated from the lowest valid pressure level as described in [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation).
 
 #### Integration over pressure
 
-Used with `integration_method="pressure"` (default). The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral over height to an integral over pressure:
+Used with `integration_level="pressure"` (default). The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral over height to an integral over pressure:
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
@@ -409,7 +409,7 @@ $$
 
 #### Integration over height
 
-Used with `integration_method="height"`. Meteorological parameters are [resampled to a uniform ellipsoidal height grid](#meteorological-parameter-extrapolation), and then integrated over height with Simpson's rule.
+Used with `integration_level="height"`. Meteorological parameters are [resampled to a uniform ellipsoidal height grid](#meteorological-parameter-extrapolation), and then integrated over height with Simpson's rule.
 
 #### Delay above the top level
 

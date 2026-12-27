@@ -9,6 +9,11 @@ ZTD does not change with the default settings.
 - With integration over height (`vertical_coordinate="height"` in 0.2.0), the `time` and `number` columns contained 0, 1, 2, … instead of the actual times and ensemble members. ZTD values were not affected.
 - A height grid that reaches above the highest level with data raises an error. Before, meteorological parameters were kept constant above that level, which made ZTD too large.
 
+### Changed
+
+- Pressure levels with missing values below the surface (e.g., MERRA-2) are extrapolated from the lowest valid level, with a warning. Before, they raised an error with integration over pressure, and the humidity was not corrected with integration over height.
+- Missing values at other levels raise an error also with integration over height. Before, they were interpolated.
+
 ### Parameters
 
 | 0.2.0 | 0.3.0 |
@@ -17,12 +22,10 @@ ZTD does not change with the default settings.
 | `surface_path` | `nwm_single_level_path` |
 | `interp_to_site=True` (default) | `output_mode="point"` (default) |
 | `interp_to_site=False` | `output_mode="vertical_profile"` |
-| `vertical_coordinate` | `integration_method`, with the same values `"pressure"` (default) and `"height"` |
+| `vertical_coordinate` | `integration_level`, with the same values `"pressure"` (default) and `"height"` |
 | - | `resample_p=0.05`: spacing in ln(p) of the levels inserted to correct the humidity, previously fixed |
 
 The old names raise a `TypeError`.
-
-Development versions between 0.1.0 and 0.2.0 also had an `integration_method`, with other values. `"pressure"` has the same meaning as before. `"auto"` and `"simpson"`, which applied Simpson's rule also to the pressure levels, are no longer available and raise a `ValueError`; use `"height"` to integrate over equally spaced heights.
 
 ## 0.2.0
 
