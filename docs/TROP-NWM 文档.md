@@ -62,7 +62,7 @@ ZTDNWMGenerator(
 | `refractive_index_constants` | tuple / str | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（见[大气折射率](#大气折射率)） |
 | `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（进度条）或 `"simple"`（日志输出） |
 | `time_batch_size` | int / None | `None` | 设置后按此大小分批处理时间维度，降低内存峰值 |
-| `resample_p` | float / str / None | `"auto"` | 在原始气压层之间插入层后，$\ln p$ 的最大间隔。`None`：只用原始气压层 |
+| `resample_p` | float / str / None | `"auto"` | 在原始气压层之间插入层后，$\ln p$ 的最大间隔；0.05 约对应气压相差 5%、高度相差 400 m。`None`：只用原始气压层 |
 | `integration_method` | str | `"auto"` | `"simpson"`：对高度积分；`"pressure"`：对气压积分（详见[数值积分与边界条件](#数值积分与边界条件)） |
 | `surface_path` | str / Path | `None` | 含 `sp` 和 `tcwv` 的文件路径，网格、时间和成员须与 `nwm_path` 一致。`nwm_path` 已包含这两个变量时不需要 |
 | `constrain_tcwv` | bool / str | `"auto"` | `True`：调整原始气压层之间的比湿，使整层水汽总量等于 `tcwv` |

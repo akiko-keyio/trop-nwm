@@ -62,7 +62,7 @@ ZTDNWMGenerator(
 | `refractive_index_constants` | tuple / str | `"aparicio2026"` | Refractivity formula: `"aparicio2026"`, `"rueger2002"`, or custom constants `(k1, k2, k3)` (see [Atmospheric Refractivity](#atmospheric-refractivity)) |
 | `progress_mode` | str | `"rich"` | Progress display: `"rich"` (spinners/bars) or `"simple"` (logger.info) |
 | `time_batch_size` | int / None | `None` | If set, splits the time dimension into batches of this size to reduce peak memory |
-| `resample_p` | float / str / None | `"auto"` | Maximum spacing in $\ln p$ after inserting levels between the original pressure levels. `None`: original levels only |
+| `resample_p` | float / str / None | `"auto"` | Maximum spacing in $\ln p$ after inserting levels between the original pressure levels; 0.05 is about 5% in pressure or 400 m in height. `None`: original levels only |
 | `integration_method` | str | `"auto"` | `"simpson"`: integrate over height. `"pressure"`: integrate over pressure (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
 | `surface_path` | str / Path | `None` | Path to a file with `sp` and `tcwv` on the same grid, times and members. Not needed if `nwm_path` contains both |
 | `constrain_tcwv` | bool / str | `"auto"` | `True`: adjust humidity between the original levels to match `tcwv` |
