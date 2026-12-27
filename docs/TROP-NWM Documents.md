@@ -220,7 +220,10 @@ custom = (77.60, 70.40, 373900.0)
 zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
 ```
 
-Combined with the ideal gas law, $k_1$ of Rueger (2002) gives a dry air refractivity per unit density about 0.16% higher than the laboratory polarizabilities, partly because $k_1$ was determined in air at its real, slightly higher density. ZTD is about 3 mm larger.
+With the constants of Rueger (2002), ZTD is about 3 mm larger than with the default formula, because the dry air refractivity per unit density is 0.16% higher. There are two reasons:
+
+- About 0.06%: $k_1$ was measured in real air, while the density here follows from the ideal gas law. At the same temperature and pressure, real air is about 0.06% denser than an ideal gas.
+- About 0.10%: the two formulas are based on different laboratory data.
 
 ### Numerical Integration and Boundary Conditions
 
