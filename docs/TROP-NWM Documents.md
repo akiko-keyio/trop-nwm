@@ -146,7 +146,9 @@ where $\epsilon = R_d / R_v \approx 0.622$ is the ratio of dry air to water vapo
 
 ### Humidity Correction
 
-Pressure-level data do not contain the humidity between two levels, so total water vapor obtained by interpolation is in error. The wet delay is approximately proportional to total water vapor (Bevis et al., 1994). The humidity between the levels is therefore adjusted so that total water vapor equals `tcwv`.
+ZTD is most accurate when computed from model-level data. These data are large, and most public products provide only pressure-level data interpolated from the model levels: 37 levels for ERA5, 33 for GFS, and only 14 for HRES and ENS. With few levels, pressure-level data do not resolve the vertical variation of humidity, and the error of the wet delay increases.
+
+`tcwv` is integrated by the model over all model levels and does not depend on the number of pressure levels. The wet delay is approximately proportional to total water vapor (Bevis et al., 1994). The humidity between the pressure levels is therefore corrected with `tcwv` as the constraint.
 
 **Step 1**: Insert levels between the pressure levels, spaced by at most 0.05 in $\ln p$ (about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
 
@@ -180,7 +182,7 @@ The figure shows an example with 14 pressure levels (ERA5, Józefosław, Poland,
 
 ![Humidity correction](images/humidity_correction.png)
 
-RMS error of ZTD at about 3000 stations in Europe in July 2026, compared with integration over all 137 model levels of ERA5:
+The table gives the RMS error of ZTD at about 3000 stations in Europe for 7 epochs in July 2026, relative to ZTD computed from ERA5 model-level data. The reference is integrated layer by layer from temperature, humidity and geopotential on the 137 model levels, with the pressure of each level computed from surface pressure and the hydrostatic equation. The 14 levels are selected from the 37 pressure levels of ERA5 and are the same as those of HRES and ENS.
 
 | Pressure levels | Before correction | After correction |
 |------|------|------|
