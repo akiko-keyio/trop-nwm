@@ -180,23 +180,6 @@ class GeoidHeight:
         self.ix = None
         self.iy = None
 
-    def _rawval0(self, ix: int, iy: int) -> int:
-        """Read a raw 16-bit pixel value with boundary wrapping."""
-        if iy < 0:
-            iy = -iy
-            ix += self.width / 2
-        elif iy >= self.height:
-            iy = 2 * (self.height - 1) - iy
-            ix += self.width / 2
-        if ix < 0:
-            ix += self.width
-        elif ix >= self.width:
-            ix -= self.width
-
-        return struct.unpack_from(
-            ">H", self.raw, (iy * self.width + ix) * 2 + self.headerlen
-        )[0]
-
     def _rawval(self, ix: int, iy: int) -> int:
         """Read a raw 16-bit pixel value with boundary wrapping."""
         if iy < 0:

@@ -1,6 +1,6 @@
 [project]
 name = "trop-nwm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tropospheric Delay Calculator from Numerical Weather Models"
 readme = "README.md"
 authors = [
@@ -8,7 +8,6 @@ authors = [
 ]
 requires-python = "==3.10.*"
 dependencies = [
-    "joblib>=1.0.0",
     "netcdf4>=1.6.0",
     "numpy>=1.22.0",
     "rich>=10.0.0",

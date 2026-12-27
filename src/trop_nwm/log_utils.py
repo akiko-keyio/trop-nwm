@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 import os
@@ -10,16 +9,12 @@ import re
 import time
 from typing import Callable, TypeVar
 
-import joblib
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
     Progress,
     ProgressColumn,
     SpinnerColumn,
-    TaskProgressColumn,
     TextColumn,
 )
 from rich.text import Text
@@ -38,7 +33,7 @@ logger = logging.getLogger("trop_nwm")
 logger.setLevel(logging.INFO)
 
 # Suppress noisy third-party debug logs
-for lib in ["eccodes", "cfgrib", "matplotlib", "PIL", "joblib"]:
+for lib in ["eccodes", "cfgrib", "matplotlib", "PIL"]:
     logging.getLogger(lib).setLevel(logging.WARNING)
 
 
@@ -151,59 +146,3 @@ def track_step(description: str) -> Callable[[F], F]:
         return wrapper  # type: ignore
 
     return decorator
-
-
-@contextlib.contextmanager
-def joblib_rich_progress(description: str, total: int):
-    """Context manager for joblib parallel processing with progress display.
-    
-    Uses rich Progress bar in 'rich' mode, only completion message in 'simple' mode.
-    """
-    t0 = time.perf_counter()
-    desc_markup = description
-    ordinal = ""
-    rest = description
-    match = re.match(r"^(\d+/\d+)(.*)", description)
-    if match:
-        ordinal, rest = match.groups()
-        desc_markup = f"[bold gold1]{ordinal}[/]{rest}"
-
-    if ProgressMode.is_rich():
-        # Rich mode: use Progress bar
-        progress = Progress(
-            SpinnerColumn(style="bold gold1"),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TaskProgressColumn(),
-            transient=True,
-        )
-        task_id = progress.add_task(desc_markup, total=total)
-
-        # Patch joblib
-        print_progress = joblib.parallel.Parallel.print_progress
-
-        def update_progress(self):
-            progress.update(task_id, completed=self.n_completed_tasks)
-            return print_progress(self)
-
-        joblib.parallel.Parallel.print_progress = update_progress
-        try:
-            with progress:
-                yield progress
-        finally:
-            joblib.parallel.Parallel.print_progress = print_progress
-    else:
-        # Simple mode: no progress bar, just execute
-        yield None
-    
-    # Both modes: show completion message
-    elapsed = time.perf_counter() - t0
-    if ordinal:
-        console.print(
-            f"[bold blue]* {ordinal}[/]{rest} [bold blue][{elapsed:.1f} s][/]"
-        )
-    else:
-        console.print(
-            f"[bold blue]*[/] {description} [bold blue][{elapsed:.1f} s][/]"
-        )

@@ -9,9 +9,9 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
   - Reads both GRIB and NetCDF via xarray IO backends, including GRIB files that mix pressure levels, surface fields and ensemble members
 
 - **Multiple computation modes**
-  - Compute refractivity and ZTD on different vertical coordinates (pressure levels or height levels)
+  - Integrate over pressure or over ellipsoidal height
   - Configurable refractivity constants and geoid models
-  - Integration method and humidity treatment selected automatically from the dataset, or set by the user
+  - Correct the humidity between pressure levels with total column water vapor, if available
 
 - **Flexible output**
   - Compute ZTD on the native NWM grid or at any given location via physically meaningful interpolation/extrapolation
@@ -19,7 +19,8 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
 
 - **Optimized for performance**
   - Fully vectorized NumPy computation
-  - Optional parallel processing for large-scale tasks
+  - Parallel processing in threads
+  - Optional time batches to reduce peak memory
 
 ## Installation
 
@@ -29,6 +30,9 @@ uv sync
 
 # Using pip
 pip install -e .
+
+# Only for GRIB files
+pip install cfgrib
 ```
 
 ## Quick Start

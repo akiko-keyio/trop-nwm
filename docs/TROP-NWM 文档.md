@@ -2,22 +2,21 @@
 
 ## 概述
 
-TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟（ZTD）。输入气象数据可从 [ECMWF Climate Data Store](https://cds.climate.copernicus.eu/) 获取。输入文件须包含：
+TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟（ZTD）。
 
-- **温度**（`t`，K）
-- **位势**（`z`，m^2/s^2）
-- **比湿**（`q`，kg/kg）
+### 输入数据
 
-数据需位于气压层上，包含纬度、经度和时间维度。
+| 数据 | 变量 | 单位 | ERA5 | HRES / ENS | GFS |
+|------|------|------|------|------|------|
+| **气压层数据**（必需） | 温度 | K | `t` | `t` | `t` |
+| | 比湿 | kg/kg | `q` | `q` | `q` |
+| | 位势 / 位势高度 | m^2/s^2 / m | `z` | `gh` | `gh` |
+| **单层数据**（可选） | 地面气压 | Pa | `sp` | `sp` | `sp` |
+| | 整层水汽总量 | kg/m^2 | `tcwv` | `tcwv` | `pwat` |
+| **气压层数** | | | 37 | 14 | 33 |
+| **下载** | | | [气压层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels)、[单层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) | [ECMWF 公开数据](https://www.ecmwf.int/en/forecasts/datasets/open-data) | [NOMADS](https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl) |
 
-以下两个地面变量可选，用于提高精度，气压层较少时作用最明显（详见[整层水汽总量约束](#整层水汽总量约束)）：
-
-- **地面气压**（`sp`，Pa）
-- **整层水汽总量**（`tcwv`，kg/m^2；NCEP 产品中为 `pwat`）
-
-这两个变量是单层数据，不属于气压层数据。ECMWF 公开数据和 GFS 的完整文件中已经包含。ERA5 需从“ERA5 hourly data on single levels”数据集下载，用 `surface_path` 传入。
-
-支持 NetCDF 和 GRIB 文件。GRIB 文件可以同时包含全部变量、气压层和集合成员，其他变量会被忽略。读取 GRIB 需要安装 `cfgrib`。
+单层数据用于[比湿修正](#比湿修正)，HRES 和 ENS 的气压层较少，建议提供。单层数据在单独的文件中时，通过 `surface_path` 传入。
 
 ---
 
@@ -29,20 +28,18 @@ TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟�
 ZTDNWMGenerator(
     nwm_path,
     location=None,
+    *,
+    surface_path=None,
     egm_type="egm96-5",
-    vertical_level="pressure_level",
-    n_jobs=-1,
-    batch_size=100_000,
-    horizontal_interpolation_method="linear",
+    vertical_coordinate="pressure",
     resample_h=(None, None, 50),
+    tcwv_humidity_correction=True,
+    horizontal_interpolation_method="linear",
     interp_to_site=True,
     refractive_index_constants="aparicio2026",
-    progress_mode="rich",
+    n_jobs=-1,
     time_batch_size=None,
-    resample_p="auto",
-    integration_method="auto",
-    surface_path=None,
-    constrain_tcwv="auto",
+    progress_mode="rich",
 )
 ```
 
@@ -50,50 +47,19 @@ ZTDNWMGenerator(
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `nwm_path` | str / Path | 必需 | NWM 气象数据文件路径 |
+| `nwm_path` | str / Path | 必需 | NWM 气压层数据文件路径 |
 | `location` | DataFrame | `None` | 站点坐标，包含 `lat`、`lon`、`alt`、`site` 列。为 `None` 时在 NWM 原始网格上计算 |
+| `surface_path` | str / Path | `None` | NWM 单层数据文件路径。`nwm_path` 已包含单层数据时不需要 |
 | `egm_type` | str | `"egm96-5"` | 大地水准面模型：`"egm96-5"` 或 `"egm2008-1"` |
-| `vertical_level` | str | `"pressure_level"` | 垂直坐标类型（详见[数值积分与边界条件](#数值积分与边界条件)） |
-| `n_jobs` | int | `-1` | 并行核心数，`-1` 使用全部 CPU |
-| `batch_size` | int | `100_000` | 向量化/并行计算切换阈值 |
+| `vertical_coordinate` | str | `"pressure"` | 积分的垂直坐标：`"pressure"`（气压）或 `"height"`（椭球高）（详见[数值积分与边界条件](#数值积分与边界条件)） |
+| `resample_h` | tuple | `(None, None, 50)` | 椭球高网格 `(h_min, h_max, interval)`，单位米，仅用于 `"height"`。`None` 自动确定 |
+| `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正气压层之间的比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
 | `horizontal_interpolation_method` | str | `"linear"` | 水平插值方法，传递给 `scipy.interpolate.RegularGridInterpolator` |
-| `resample_h` | tuple | `(None, None, 50)` | 高度重采样参数 `(h_min, h_max, interval)`，单位米。`None` 自动确定 |
 | `interp_to_site` | bool | `True` | `True`：输出站点 ZTD；`False`：输出完整垂直剖面 |
-| `refractive_index_constants` | tuple / str | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（见[大气折射率](#大气折射率)） |
-| `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（进度条）或 `"simple"`（日志输出） |
+| `refractive_index_constants` | str / tuple | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（详见[大气折射率](#大气折射率)） |
+| `n_jobs` | int | `-1` | 并行线程数，`-1` 使用全部 CPU |
 | `time_batch_size` | int / None | `None` | 设置后按此大小分批处理时间维度，降低内存峰值 |
-| `resample_p` | float / str / None | `"auto"` | 在原始气压层之间插入层后，$\ln p$ 的最大间隔。`None`：只用原始气压层 |
-| `integration_method` | str | `"auto"` | `"simpson"`：对高度积分；`"pressure"`：对气压积分（详见[数值积分与边界条件](#数值积分与边界条件)） |
-| `surface_path` | str / Path | `None` | 含 `sp` 和 `tcwv` 的文件路径，网格、时间和成员须与 `nwm_path` 一致。`nwm_path` 已包含这两个变量时不需要 |
-| `constrain_tcwv` | bool / str | `"auto"` | `True`：调整原始气压层之间的比湿，使整层水汽总量等于 `tcwv` |
-
-### 自动选项
-
-取值为 `"auto"` 的选项根据数据集的气压层和变量自动确定，实际采用的选项会写入日志。
-
-| 数据集 | `integration_method` | `constrain_tcwv` | `resample_p` |
-|--------|----------------------|------------------|--------------|
-| 有 `sp` 和 `tcwv` | `"pressure"` | `True` | `0.05` |
-| 缺少 `sp` 或 `tcwv` | `"pressure"` | `False` | `None` |
-| 任意数据集，`vertical_level="h"` | `"simpson"` | `False` | `None` |
-
-对 ERA5（37 层）和 GFS，`sp` 和 `tcwv` 使 ZTD 变化约 1 mm。ECMWF 公开数据（HRES 和 ENS，13 或 14 层）需要这两个变量才能达到最好的精度，缺少时日志中会给出警告。
-
-所有选项都可以自行指定：
-
-```python
-# 例：ECMWF 公开数据，地面变量在单独的文件中
-zg = ZTDNWMGenerator(nwm_path="ens_pl.nc", location=loc, surface_path="ens_sfc.nc")
-
-# 例：恢复加入自动选项之前的结果
-zg = ZTDNWMGenerator(
-    nwm_path="era5_pl.nc",
-    location=loc,
-    integration_method="simpson",
-    resample_p=None,
-    refractive_index_constants="rueger2002",
-)
-```
+| `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（动态显示）或 `"simple"`（日志输出） |
 
 ### run()
 
@@ -107,7 +73,7 @@ zg = ZTDNWMGenerator(
 | `site` | str | 站点标识符 |
 | `ztd` | float | 天顶对流层延迟（mm） |
 
-当 `interp_to_site=False` 时，额外包含 `h` 列（高度层，单位 m）。`resample_p="auto"` 插入的层不会输出。
+当 `interp_to_site=False` 时，额外包含 `h` 列（高度层，单位 m）。
 
 处理集合产品（如包含多个成员的 EDA）时，输出会包含 `number` 列标识各集合成员。
 
@@ -178,6 +144,49 @@ $$
 
 其中 $\epsilon = R_d / R_v \approx 0.622$（干空气与水汽气体常数比）。
 
+### 比湿修正
+
+气压层数据不包含两层之间的比湿，插值得到的水汽总量存在误差。湿延迟与水汽总量近似成正比（Bevis et al., 1994），因此调整两层之间的比湿，使水汽总量等于 `tcwv`。
+
+**第一步**：在气压层之间插入新层， $\ln p$ 间隔不超过 0.05（约 400 m）。 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
+
+**第二步**：调整新层的比湿：
+
+$$
+q = q_b \exp(\lambda \phi)
+$$
+
+其中系数 $\lambda$ 由水汽总量确定（ $p_s$ 为地面气压 `sp`）：
+
+$$
+\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
+$$
+
+$\phi$ 为调整量的垂直分布，在原始气压层上为 0。满足上式的分布不唯一，采用约束变分法（Zhang and Lin, 1997），取变化最平缓的分布（一阶近似）：
+
+$$
+\frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad x = \ln p
+$$
+
+地面以下的层不调整。调整后的比湿不超过饱和比湿，饱和水汽压（hPa）为（Buck, 1981）：
+
+$$
+e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
+$$
+
+**第三步**：由静力平衡方程计算新层的高度，原始气压层的高度不变。
+
+下图为 14 个气压层的实例（ERA5，波兰 Józefosław，2026-07-03 00 UTC）。修正前水汽总量偏小 1.6 kg/m^2，ZTD 偏小 10.2 mm；修正后 ZTD 误差为 0.2 mm。
+
+![比湿修正](images/humidity_correction.png)
+
+以 ERA5 全部 137 个模式层的积分为参考，欧洲约 3000 站 2026 年 7 月的 ZTD 均方根误差如下：
+
+| 气压层数 | 修正前 | 修正后 |
+|------|------|------|
+| 14 | 5.6 mm | 1.1 mm |
+| 37 | 1.3 mm | 1.0 mm |
+
 ### 大气折射率
 
 总折射率为静力学和非静力学（湿）分量之和：
@@ -186,33 +195,58 @@ $$
 N = N_h + N_w
 $$
 
-静力学分量与湿空气密度 $\rho_m$ 成正比。折射率公式由 `refractive_index_constants` 参数选择。
-
-**`"aparicio2026"`**（默认）：由干空气密度 $\rho_d$ 和水汽密度 $\rho_w$（kg/m^3）计算折射率（Aparicio, 2026）：
+公式由 `refractive_index_constants` 选择，密度按理想气体计算：
 
 $$
-N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \, \rho_d + A_w \, \rho_w
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+其中 $\rho_d$、 $\rho_w$、 $\rho_m$ 分别为干空气、水汽和湿空气密度。
+
+**`"aparicio2026"`**（默认）：由密度计算（Aparicio, 2026）：
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
 $$
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-其中 $N_h \propto A_d (\rho_d + \rho_w)$，$N_w \propto (A_w - A_d) \rho_w$。干空气系数由 N2、O2、Ar 和 CO2 的实验室极化率（Schmidt and Moldover, 2003）和 2026 年的大气成分得到，2000 年以来的变化对 ZTD 的影响小于 0.1 mm。
-
-**`"rueger2002"` 或自定义常数** $(k_1, k_2, k_3)$：
-
 $$
-N_h = k_1 R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 \frac{R_d}{R_v}
+c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
 $$
 
-| 常数 | `"rueger2002"` | 单位 | 来源 |
-|------|----------------|------|------|
+其中 $A_d$ 和 $A_w$ 为干空气和水汽单位密度的折射率（m^3/kg），由实验室测量值确定； $c$ 为密度的二阶修正。
+
+**`"rueger2002"`**：由气压和温度计算（Rueger, 2002）：
+
+$$
+N_h = k_1 Z_d R_d \rho_m
+$$
+
+$$
+N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
+$$
+
+其中 $Z_d$ 为干空气的压缩因子。 $k_1$ 由真实空气测得，而密度按理想气体计算，乘以 $Z_d$ 使两者一致（Healy, 2009）。 $Z_d$ 由 Owens (1967) 的公式计算（Kleijer, 2004，式 4.31），取 $p = 1013.25$ hPa， $T = 273.15$ K：
+
+$$
+Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+| 常数 | 值 | 单位 | 来源 |
+|------|------|------|------|
 | $k_1$ | 77.689 | K/hPa | Rueger (2002) |
 | $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
+| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
 | $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
 | $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+
+两种公式依据的测量数据不同，`"rueger2002"` 的 ZTD 约大 1.5 mm。
+
+**`(k1, k2, k3)`**：自定义常数，公式与 `"rueger2002"` 相同，取 $Z_d = 1$：
 
 ```python
 # 例：使用 Bevis et al. (1994) 的常数 (k1, k2, k3)
@@ -220,42 +254,41 @@ custom = (77.60, 70.40, 373900.0)
 zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
 ```
 
-Rueger (2002) 的 $k_1$ 与理想气体状态方程一起使用时，单位密度的干空气折射率比由实验室极化率得到的值约高 0.16%，部分原因是 $k_1$ 由真实空气测得，其密度略大于理想气体。ZTD 约大 3 mm。
-
 ### 数值积分与边界条件
 
 ZTD 由模型层内的数值积分和模型顶层以上的边界条件两部分组成：
 
 $$
-\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \, dh + \text{ZTD}_{top}
+\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
-积分节点可配置：
+积分的垂直坐标由 `vertical_coordinate` 选择。
 
-- `vertical_level = "pressure_level"`：直接使用模型定义的原始气压层作为积分节点。
-- `vertical_level = "h"`：先将气象参数重采样到固定间隔的椭球高网格（间隔由 `resample_h` 指定），然后在该网格上执行积分。该模式需执行气象参数垂直插值和外推步骤。
-
-积分方法由 `integration_method` 指定：
-
-- `integration_method = "simpson"`：用 Simpson 法对高度积分。$N$ 随高度呈指数而非抛物线变化，层间隔越大，误差越大。
-- `integration_method = "pressure"`：利用静力平衡方程 $dp = -\rho_m g \, dh$，改为对气压积分：
+**`"pressure"`**（默认）：以气压层为节点，由静力平衡方程 $dh = -dp / (\rho_m g)$ 转换为对气压积分：
 
 $$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \, g(\varphi, H)} \, dp + \text{ZTD}_{top}
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-采用 `"pressure"` 时，每层内两个分量分别积分：
-
-- 静力学分量：$N_h / \rho_m$ 近似为常数，延迟只取决于空气质量和重力，与气压层之间的温度无关。重力随高度近似线性变化，因此层内被积函数按 $\ln p$ 线性变化积分。
-- 湿分量：假定被积函数 $y = 10^{-6} N_w \, p / (\rho_m g)$ 随 $\ln p$ 呈指数变化，该层的延迟为
+静力学分量 $f$ 在层内随 $\ln p$ 线性变化：
 
 $$
-\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln y_{i+1} - \ln y_i} \cdot \ln \frac{p_{i+1}}{p_i}
+\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
 $$
 
-正高 $H$ 处的重力为 $g(\varphi, H) = g(\varphi) \cdot \left(\dfrac{R(\varphi)}{R(\varphi) + H}\right)^2$，与前述高程转换一致。
+湿分量 $y$ 在层内随 $\ln p$ 指数变化：
 
-该方法要求廓线完整。地面以下的层被掩膜的数据，请使用 `vertical_level="h"`。
+$$
+\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
+$$
+
+正高 $H$ 处的重力为：
+
+$$
+g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
+$$
+
+**`"height"`**：先将气象参数重采样到固定间隔的椭球高网格（间隔由 `resample_h` 指定），然后用 Simpson 法对高度积分。地面以下的气压层为缺测值时，须采用此方式。
 
 顶层 ZTD 仅考虑静力学延迟 ZHD，采用 Davis 改进的 Saastamoinen 模型：
 
@@ -263,59 +296,18 @@ $$
 \text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
 $$
 
-其中 $p$ 为气压（hPa），$\varphi$ 为纬度（rad），$h$ 为椭球高（m）。
-
-### 整层水汽总量约束
-
-气压层较少的产品不包含相邻两层之间的湿度变化。整层水汽总量 `tcwv` 由 NWM 在全部模式层上积分得到，包含这部分信息。设置 `constrain_tcwv=True` 时，调整原始气压层之间的比湿，使其与 `tcwv` 一致。
-
-**已知量**：原始气压层上的比湿 $q_i$，以及 `tcwv` 的定义，其中 $p_s$ 为地面气压（`sp`）：
-
-$$
-\frac{1}{g_0} \int_0^{p_s} q \, dp = \text{tcwv}
-$$
-
-**步骤 1**：在原始气压层之间插入层，使 $x = \ln p$ 的间隔不超过 `resample_p`。$\ln q$ 和 $T$ 随 $x$ 线性插值，得到初值 $q_b$ 和温度 $T$。
-
-**步骤 2**：上述条件不能唯一确定廓线。按照约束变分分析的原则（Zhang and Lin, 1997），取满足条件的最小调整量。令 $\delta(x) = \ln(q / q_b)$：
-
-$$
-\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{s.t.} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \, e^{\delta} \, dp = \text{tcwv}
-$$
-
-引入拉格朗日乘子 $\lambda$，对 $\delta$ 取一阶近似，欧拉-拉格朗日方程为：
-
-$$
-\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \, p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
-$$
-
-其解为 $\delta = \lambda \phi(x)$，$\phi$ 由 $q_b \, p / g_0$ 在每层内积分两次得到，具有以下性质：
-
-- 原始气压层上的比湿不变。
-- 当层内 $q_b \, p$ 为常数时，$\phi \propto s(1 - s)$，其中 $s$ 为层内相对位置。层越厚、水汽越多，调整量越大。
-- 地面以下的层不调整。
-- $q$ 始终为正。
-
-**步骤 3**：用牛顿法由整层水汽总量条件求解 $\lambda$。比湿不超过液态水面饱和值（Buck, 1981；ECMWF, 2021）：
-
-$$
-e_{sat} = 6.1121 \exp\left(17.502 \, \frac{T - 273.16}{T - 32.19}\right)
-$$
-
-**步骤 4**：由静力平衡方程计算插入层的高度，并按原始层厚缩放。
-
-该约束恢复的是整层水汽总量，不是准确的垂直分布；ZTD 对垂直分布较不敏感。气压层较密时对 ZTD 影响很小。`sp` 和 `tcwv` 须与气压层数据来自同一产品、时间和网格。无法与 `tcwv` 一致时，日志中会给出警告。
+其中 $p$ 为气压（hPa）， $\varphi$ 为纬度（rad）， $h$ 为椭球高（m）。
 
 ### 气象参数垂直插值和外推
 
-设置 `vertical_level = "h"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$。
+设置 `vertical_coordinate="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$。
 
-**插值**（$h_k \ge h_{bottom}$）：
+**插值**（ $h_k \ge h_{bottom}$）：
 
 - 气压 $p$ 和水汽压 $e$ 随高度呈指数变化，采用对数线性插值
 - 温度 $T$ 随高度近似线性变化，采用线性插值
 
-**外推**（$h_k < h_{bottom}$，低于模型底层）：
+**外推**（ $h_k < h_{bottom}$，低于模型底层）：
 
 - 水汽压保持定值：
 
@@ -345,17 +337,17 @@ $$
 
 数值积分生成所有站点坐标和高度层上的三维 ZTD 数据。设置 `interp_to_site=True` 时将 ZTD 插值或外推至站点高程。
 
-**插值**（站点在相邻高度层之间，$h_{site} \ge h_{bottom}$）：
+**插值**（站点在相邻高度层之间， $h_{site} \ge h_{bottom}$）：
 
-采用对数线性插值。设 $h_i$ 和 $h_{i+1}$ 为包围站点的相邻高度层：
+设 $h_i$ 和 $h_{i+1}$ 为包围站点的相邻高度层， $w = (h_{site} - h_i) / (h_{i+1} - h_i)$。
+
+采用三次 Hermite 插值，两端的导数为 $-10^{-6} N$：
 
 $$
-\ln \text{ZTD}(h_{site}) = \ln \text{ZTD}_i + \frac{h_{site} - h_i}{h_{i+1} - h_i} \cdot \left( \ln \text{ZTD}_{i+1} - \ln \text{ZTD}_i \right)
+\text{ZTD}(h_{site}) = (1 + 2w)(1 - w)^2 \text{ZTD}_i + w^2 (3 - 2w) \text{ZTD}_{i+1} - 10^{-6} (h_{i+1} - h_i) \left[ w (1 - w)^2 N_i - w^2 (1 - w) N_{i+1} \right]
 $$
 
-采用 `integration_method="pressure"` 时，改用三次 Hermite 插值，斜率由折射率给出：$d\text{ZTD}/dh = -10^{-6} N$。
-
-**外推**（站点低于最低高度层，$h_{site} < h_{bottom}$）：
+**外推**（站点低于最低高度层， $h_{site} < h_{bottom}$）：
 
 1. 按上节方法外推底层气象参数到站点高度，计算站点折射率 $N_{site}$。
 2. 梯形积分外推层的延迟增量：
@@ -373,11 +365,14 @@ $$
 ## 参考文献
 
 - Aparicio, J. M. (2026). An update to the expression of atmospheric refractivity for GNSS signals. *Atmospheric Measurement Techniques*, 19, 5135-5155. https://doi.org/10.5194/amt-19-5135-2026
-- ECMWF (2021). *IFS documentation CY47R3 -- Part IV: Physical processes*. Chapter 12.
-- Mahoney, M. J. (2001). A discussion of various measures of altitude. *NASA Jet Propulsion Laboratory*.
-- Rueger, J. M. (2002). Refractive index formulae for radio waves. *Proceedings of the FIG XXII International Congress*.
-- Schmidt, J. W., & Moldover, M. R. (2003). Dielectric permittivity of eight gases measured with cross capacitors. *International Journal of Thermophysics*, 24, 375-403.
+- Bevis, M., et al. (1994). GPS meteorology: Mapping zenith wet delays onto precipitable water. *Journal of Applied Meteorology*, 33(3), 379-386.
 - Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
-- Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.
-- Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6).
+- Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6), 1593-1607. https://doi.org/10.1029/RS020i006p01593
+- ECMWF (2021). *IFS documentation CY47R3 -- Part IV: Physical processes*. Chapter 12.
+- Healy, S. (2009). *Refractivity coefficients used in the assimilation of GPS radio occultation measurements*. GRAS SAF Report 09. https://rom-saf.eumetsat.int/general-documents/gsr/gsr_09.pdf
+- Kleijer, F. (2004). *Troposphere modeling and filtering for precise GPS leveling*. Publications on Geodesy 56, Netherlands Geodetic Commission. https://doi.org/10.54419/qz77xn
+- Mahoney, M. J. (2001). A discussion of various measures of altitude. *NASA Jet Propulsion Laboratory*.
+- Owens, J. C. (1967). Optical refractive index of air: Dependence on pressure, temperature and composition. *Applied Optics*, 6(1), 51-59.
+- Rueger, J. M. (2002). Refractive index formulae for radio waves. *Proceedings of the FIG XXII International Congress*. https://www.fig.net/resources/proceedings/fig_proceedings/fig_2002/Js28/JS28_rueger.pdf
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.
+- Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.

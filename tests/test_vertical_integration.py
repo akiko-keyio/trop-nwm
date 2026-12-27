@@ -2,12 +2,13 @@ import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from scipy.integrate import quad, trapezoid
+from scipy.integrate import quad, simpson, trapezoid
 
 from trop_nwm.ztd_nwm import (
     _G0,
@@ -15,6 +16,7 @@ from trop_nwm.ztd_nwm import (
     _RV,
     ZTDNWMGenerator,
     calculate_refractivity,
+    dry_air_compressibility,
     geopotential_to_orthometric,
     normal_gravity,
     saturation_specific_humidity,
@@ -79,19 +81,24 @@ class VerticalIntegrationTests(unittest.TestCase):
     def generator(self, path, **kwargs):
         return ZTDNWMGenerator(path, self.location, progress_mode="simple", **kwargs)
 
-    def test_pressure_integration_agrees_with_simpson_on_dense_levels(self):
+    def test_pressure_and_height_coordinates_agree_on_dense_levels(self):
         path, _ = self.write(DENSE)
-        simpson = self.generator(path, integration_method="simpson").run()
-        pressure = self.generator(path, integration_method="pressure").run()
-        np.testing.assert_allclose(pressure.ztd, simpson.ztd, atol=0.3)
+        pressure = self.generator(path).run()
+        height = self.generator(path, vertical_coordinate="height").run()
+        np.testing.assert_allclose(pressure.ztd, height.ztd, atol=0.3)
 
     def test_pressure_integration_is_accurate_on_coarse_levels(self):
         reference = self.generator(self.write(DENSE)[0]).run().ztd
         path, _ = self.write(COARSE)
-        simpson = self.generator(path, integration_method="simpson").run().ztd
-        pressure = self.generator(path).run().ztd
-        self.assertLess(np.abs(pressure - reference).max(), 1.0)
-        self.assertGreater(np.abs(simpson - reference).max(), 5.0)
+        zg = self.generator(path)
+        self.assertLess(np.abs(zg.run().ztd - reference).max(), 1.0)
+        zg._integrate_profiles()
+
+        # Simpson's rule on the same levels has a much larger error
+        profile = zg.ds.isel(number=0, time=0, site_index=0)
+        by_height = simpson(profile.n.values, x=-profile.h.values) * 1e-3
+        by_pressure = float(profile.ztd[-1] - profile.ztd[0]) * 1e3
+        self.assertGreater(abs(by_height - by_pressure), 5.0)
 
     def test_tcwv_recovers_moist_layer_between_levels(self):
         reference = self.generator(self.write(DENSE, moist_layer=1.0)[0]).run().ztd
@@ -107,7 +114,8 @@ class VerticalIntegrationTests(unittest.TestCase):
         zg = self.generator(path, surface_path=surface)
         zg.read_met_file()
         q_before = zg.ds.q.isel(number=0, time=0, lat=0, lon=0).sortby("pressure_level").values
-        zg._run_core_pipeline()
+        zg._prepare_profiles()
+        zg._integrate_profiles()
         profile = zg.ds.isel(number=0, time=0, site_index=0)
         kept = profile.q.sel(pressure_level=COARSE, method="nearest").values
         np.testing.assert_allclose(kept, q_before, rtol=1e-6)
@@ -118,24 +126,74 @@ class VerticalIntegrationTests(unittest.TestCase):
         column = trapezoid(q, fine) * 100 / _G0
         self.assertAlmostEqual(column, moist_column(COARSE, 1.0)[3], delta=0.02)
 
-    def test_automatic_options(self):
-        cases = [
-            (DENSE, False, {}, ("pressure", False, None)),
-            (DENSE, True, {}, ("pressure", True, 0.05)),
-            (COARSE, False, {}, ("pressure", False, None)),
-            (COARSE, True, {}, ("pressure", True, 0.05)),
-            (COARSE, True, {"constrain_tcwv": False}, ("pressure", False, None)),
-            (COARSE, True, {"resample_p": None}, ("pressure", False, None)),
-            (COARSE, True, {"integration_method": "simpson"}, ("simpson", True, 0.05)),
-            (COARSE, True, {"vertical_level": "h"}, ("simpson", False, None)),
-        ]
-        for levels, use_surface, options, expected in cases:
-            with self.subTest(n_levels=len(levels), surface=use_surface, **options):
-                path, surface = self.write(levels)
-                zg = self.generator(path, surface_path=surface if use_surface else None, **options)
+    def test_humidity_is_corrected_only_with_sp_and_tcwv(self):
+        for coordinate in ("pressure", "height"):
+            with self.subTest(vertical_coordinate=coordinate):
+                path, surface = self.write(COARSE, moist_layer=1.0)
+                options = {"vertical_coordinate": coordinate}
+                without = self.generator(path, **options).run().ztd
+                corrected = self.generator(path, surface_path=surface, **options).run().ztd
+                off = self.generator(
+                    path, surface_path=surface, tcwv_humidity_correction=False, **options
+                ).run().ztd
+                np.testing.assert_array_equal(off, without)
+                self.assertGreater((corrected - without).max(), 3.0)
+
+    def test_threads_and_blocks_do_not_change_the_result(self):
+        path, surface = self.write(COARSE, moist_layer=1.0)
+        location = pd.concat([self.location.assign(alt=100.0 * i) for i in range(6)])
+        location = location.assign(site=[f"S{i}" for i in range(12)]).reset_index(drop=True)
+        for options in ({}, {"vertical_coordinate": "height"}, {"interp_to_site": False}):
+            with self.subTest(**options):
+                arguments = dict(surface_path=surface, progress_mode="simple", **options)
+                expected = ZTDNWMGenerator(path, location, n_jobs=1, **arguments).run()
+                with patch("trop_nwm.ztd_nwm._BLOCK_SIZE", 6):
+                    actual = ZTDNWMGenerator(path, location, n_jobs=4, **arguments).run()
+                pd.testing.assert_frame_equal(actual, expected)
+
+    def test_grid_output_without_location(self):
+        path, _ = self.write(COARSE, members=1)
+        df = ZTDNWMGenerator(path, progress_mode="simple").run()
+        self.assertEqual(list(df.columns), ["time", "site", "h", "ztd"])
+        self.assertEqual(len(df), 9 * len(COARSE))
+
+    def test_station_between_last_and_first_meridian_of_a_global_grid(self):
+        path, _ = self.write(COARSE, members=1)
+        ds = xr.load_dataset(path)
+        lon = np.arange(0.0, 360.0, 90.0)
+        ds = ds.isel(longitude=0, drop=True).expand_dims(longitude=lon, axis=-1).copy()
+        ds["t"] = ds.t + ds.longitude / 90.0  # 0 K at 0 deg, 3 K at 270 deg
+        ds.to_netcdf(Path(self.folder.name) / "global.nc")
+        for lon_station, expected in ((315.0, 1.5), (-45.0, 1.5), (-90.0, 3.0), (45.0, 0.5)):
+            with self.subTest(lon=lon_station):
+                station = self.location.iloc[:1].assign(lon=lon_station)
+                zg = ZTDNWMGenerator(
+                    Path(self.folder.name) / "global.nc", station, progress_mode="simple"
+                )
                 zg.read_met_file()
-                actual = (zg._integration_method, zg._constrain_tcwv, zg._resample_p)
-                self.assertEqual(actual, expected)
+                zg.horizontal_interpolate()
+                increment = zg.ds.t.values.ravel() - ds.t.isel(longitude=0, latitude=0).values.ravel()
+                np.testing.assert_allclose(increment, expected, atol=1e-9)
+
+    def test_station_outside_a_regional_grid_raises_an_error(self):
+        path, _ = self.write(COARSE)
+        for lon in (9.0, 11.0):
+            for coordinate in ("pressure", "height"):
+                with self.subTest(lon=lon, coordinate=coordinate), self.assertRaises(ValueError):
+                    ZTDNWMGenerator(
+                        path,
+                        self.location.assign(lon=lon),
+                        vertical_coordinate=coordinate,
+                        progress_mode="simple",
+                    ).run()
+
+    def test_station_below_the_height_grid_is_extrapolated(self):
+        path, _ = self.write(DENSE, members=1)
+        default = self.generator(path, vertical_coordinate="height").run().ztd
+        raised = self.generator(
+            path, vertical_coordinate="height", resample_h=(500, None, 50)
+        ).run().ztd
+        np.testing.assert_allclose(raised, default, atol=1.0)
 
     def test_inserted_levels_are_not_in_profile_output(self):
         path, surface = self.write(COARSE, members=1)
@@ -145,16 +203,17 @@ class VerticalIntegrationTests(unittest.TestCase):
     def test_invalid_options(self):
         path, _ = self.write(COARSE)
         for options in (
-            {"integration_method": "other"},
-            {"resample_p": -0.1},
-            {"constrain_tcwv": "yes"},
-            {"constrain_tcwv": True, "resample_p": None},
-            {"vertical_level": "h", "integration_method": "pressure"},
+            {"vertical_coordinate": "h"},
+            {"tcwv_humidity_correction": "yes"},
+            {"resample_h": (None, None, 0)},
+            {"n_jobs": 0},
         ):
             with self.subTest(**options), self.assertRaises(ValueError):
                 self.generator(path, **options)
         with self.assertRaises(ValueError):  # sp and tcwv are missing
-            self.generator(path, constrain_tcwv=True).run()
+            self.generator(path, surface_path=path).run()
+        with self.assertRaises(TypeError):  # removed in 0.2.0
+            self.generator(path, vertical_level="h")
 
     def test_surface_file_must_cover_the_grid(self):
         path, surface = self.write(COARSE)
@@ -185,7 +244,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         np.testing.assert_allclose(
             without_surface.run().ztd, self.generator(path).run().ztd, atol=0.02
         )
-        self.assertFalse(without_surface._constrain_tcwv)
+        self.assertNotIn("tcwv", without_surface.ds)
 
         to_grib(fields, grib, mode="ab")
         expected = self.generator(path, surface_path=surface).run().ztd
@@ -204,13 +263,19 @@ class VerticalIntegrationTests(unittest.TestCase):
         df = self.generator(Path(self.folder.name) / "steps.nc").run()
         np.testing.assert_array_equal(np.unique(df.time.values), start + steps)
 
-    def test_incomplete_profiles_raise_an_error(self):
+    def test_incomplete_profiles_need_height_coordinate(self):
         path, _ = self.write(COARSE)
         ds = xr.load_dataset(path)
         masked = ds.where(ds.level < 1000)
         masked.to_netcdf(Path(self.folder.name) / "masked.nc")
         with self.assertRaises(ValueError):
             self.generator(Path(self.folder.name) / "masked.nc").run()
+        df = self.generator(
+            Path(self.folder.name) / "masked.nc", vertical_coordinate="height"
+        ).run()
+        reference = self.generator(path, vertical_coordinate="height").run()
+        station_b = df.site == "B"  # above the masked level
+        np.testing.assert_allclose(df.ztd[station_b], reference.ztd[station_b], atol=1e-6)
 
     def test_surface_variables_in_wrong_units_raise_an_error(self):
         path, surface = self.write(COARSE)
@@ -328,10 +393,17 @@ class RefractivityTests(unittest.TestCase):
         default = np.add(*calculate_refractivity(p, e, t))
         aparicio = np.add(*calculate_refractivity(p, e, t, "aparicio2026"))
         rueger = np.add(*calculate_refractivity(p, e, t, "rueger2002"))
-        constants = np.add(*calculate_refractivity(p, e, t, (77.689, 71.2952, 375463.0)))
         np.testing.assert_array_equal(default, aparicio)
-        np.testing.assert_array_equal(rueger, constants)
         np.testing.assert_allclose(aparicio, rueger, rtol=3e-3)
+
+    def test_rueger2002_is_corrected_for_compressibility(self):
+        """k1 Z_d, with Z_d of Owens (1967) checked against CIPM-2007 (Picard et al., 2008)."""
+        p, t = 101325.0, 273.15
+        z_d = 1 - p / t * 1.58123e-6 + (p / t) ** 2 * 1.83e-11
+        corrected, _ = calculate_refractivity(p / 100, 0.0, t, "rueger2002")
+        published, _ = calculate_refractivity(p / 100, 0.0, t, (77.689, 71.2952, 375463.0))
+        self.assertAlmostEqual(corrected / published, z_d, delta=1e-5)
+        self.assertAlmostEqual(dry_air_compressibility(p / 100, t), 1 / 1.000588, delta=1e-6)
 
     def test_dry_air_coefficient_follows_from_laboratory_polarizabilities(self):
         """Schmidt and Moldover (2003) values for N2, O2, Ar and CO2 give the dry-air term."""
