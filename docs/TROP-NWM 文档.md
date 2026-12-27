@@ -62,7 +62,7 @@ ZTDNWMGenerator(
 | `refractive_index_constants` | tuple / str | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（见[大气折射率](#大气折射率)） |
 | `progress_mode` | str | `"rich"` | 进度显示模式：`"rich"`（进度条）或 `"simple"`（日志输出） |
 | `time_batch_size` | int / None | `None` | 设置后按此大小分批处理时间维度，降低内存峰值 |
-| `resample_p` | float / str / None | `"auto"` | 在原始气压层之间插入层后，$\ln p$ 的最大间隔；0.05 约对应气压相差 5%、高度相差 400 m。`None`：只用原始气压层 |
+| `resample_p` | float / str / None | `"auto"` | 在原始气压层之间插入层后， $\ln p$ 的最大间隔；0.05 约对应气压相差 5%、高度相差 400 m。`None`：只用原始气压层 |
 | `integration_method` | str | `"auto"` | `"simpson"`：对高度积分；`"pressure"`：对气压积分（详见[数值积分与边界条件](#数值积分与边界条件)） |
 | `surface_path` | str / Path | `None` | 含 `sp` 和 `tcwv` 的文件路径，网格、时间和成员须与 `nwm_path` 一致。`nwm_path` 已包含这两个变量时不需要 |
 | `constrain_tcwv` | bool / str | `"auto"` | `True`：调整原始气压层之间的比湿，使整层水汽总量等于 `tcwv` |
@@ -191,14 +191,14 @@ $$
 **`"aparicio2026"`**（默认）：由干空气密度 $\rho_d$ 和水汽密度 $\rho_w$（kg/m^3）计算折射率（Aparicio, 2026）：
 
 $$
-N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \, \rho_d + A_w \, \rho_w
+N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \thinspace \rho_d + A_w \thinspace \rho_w
 $$
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-其中 $N_h \propto A_d (\rho_d + \rho_w)$，$N_w \propto (A_w - A_d) \rho_w$。干空气系数由 N2、O2、Ar 和 CO2 的实验室极化率（Schmidt and Moldover, 2003）和 2026 年的大气成分得到，2000 年以来的变化对 ZTD 的影响小于 0.1 mm。
+其中 $N_h \propto A_d (\rho_d + \rho_w)$， $N_w \propto (A_w - A_d) \rho_w$。干空气系数由 N2、O2、Ar 和 CO2 的实验室极化率（Schmidt and Moldover, 2003）和 2026 年的大气成分得到。该系数随大气成分略有变化：采用 2000 年的大气成分时，ZTD 相差不到 0.1 mm。
 
 **`"rueger2002"` 或自定义常数** $(k_1, k_2, k_3)$：
 
@@ -227,7 +227,7 @@ Rueger (2002) 的 $k_1$ 与理想气体状态方程一起使用时，单位密�
 ZTD 由模型层内的数值积分和模型顶层以上的边界条件两部分组成：
 
 $$
-\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \, dh + \text{ZTD}_{top}
+\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
 积分节点可配置：
@@ -237,17 +237,17 @@ $$
 
 积分方法由 `integration_method` 指定：
 
-- `integration_method = "simpson"`：用 Simpson 法对高度积分。$N$ 随高度呈指数而非抛物线变化，层间隔越大，误差越大。
-- `integration_method = "pressure"`：利用静力平衡方程 $dp = -\rho_m g \, dh$，改为对气压积分：
+- `integration_method = "simpson"`：用 Simpson 法对高度积分。 $N$ 随高度呈指数而非抛物线变化，层间隔越大，误差越大。
+- `integration_method = "pressure"`：利用静力平衡方程 $dp = -\rho_m g \thinspace dh$，改为对气压积分：
 
 $$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \, g(\varphi, H)} \, dp + \text{ZTD}_{top}
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g(\varphi, H)} \thinspace dp + \text{ZTD}_{top}
 $$
 
 采用 `"pressure"` 时，每层内两个分量分别积分：
 
-- 静力学分量：$N_h / \rho_m$ 近似为常数，延迟只取决于空气质量和重力，与气压层之间的温度无关。重力随高度近似线性变化，因此层内被积函数按 $\ln p$ 线性变化积分。
-- 湿分量：假定被积函数 $y = 10^{-6} N_w \, p / (\rho_m g)$ 随 $\ln p$ 呈指数变化，该层的延迟为
+- 静力学分量： $N_h / \rho_m$ 近似为常数，延迟只取决于空气质量和重力，与气压层之间的温度无关。重力随高度近似线性变化，因此层内被积函数按 $\ln p$ 线性变化积分。
+- 湿分量：假定被积函数 $y = 10^{-6} N_w \thinspace p / (\rho_m g)$ 随 $\ln p$ 呈指数变化，该层的延迟为
 
 $$
 \Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln y_{i+1} - \ln y_i} \cdot \ln \frac{p_{i+1}}{p_i}
@@ -263,7 +263,7 @@ $$
 \text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
 $$
 
-其中 $p$ 为气压（hPa），$\varphi$ 为纬度（rad），$h$ 为椭球高（m）。
+其中 $p$ 为气压（hPa）， $\varphi$ 为纬度（rad）， $h$ 为椭球高（m）。
 
 ### 整层水汽总量约束
 
@@ -272,34 +272,34 @@ $$
 **已知量**：原始气压层上的比湿 $q_i$，以及 `tcwv` 的定义，其中 $p_s$ 为地面气压（`sp`）：
 
 $$
-\frac{1}{g_0} \int_0^{p_s} q \, dp = \text{tcwv}
+\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
 $$
 
-**步骤 1**：在原始气压层之间插入层，使 $x = \ln p$ 的间隔不超过 `resample_p`。$\ln q$ 和 $T$ 随 $x$ 线性插值，得到初值 $q_b$ 和温度 $T$。
+**步骤 1**：在原始气压层之间插入层，使 $x = \ln p$ 的间隔不超过 `resample_p`。 $\ln q$ 和 $T$ 随 $x$ 线性插值，得到初值 $q_b$ 和温度 $T$。
 
 **步骤 2**：上述条件不能唯一确定廓线。按照约束变分分析的原则（Zhang and Lin, 1997），取满足条件的最小调整量。令 $\delta(x) = \ln(q / q_b)$：
 
 $$
-\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{s.t.} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \, e^{\delta} \, dp = \text{tcwv}
+\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{s.t.} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \thinspace e^{\delta} \thinspace dp = \text{tcwv}
 $$
 
 引入拉格朗日乘子 $\lambda$，对 $\delta$ 取一阶近似，欧拉-拉格朗日方程为：
 
 $$
-\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \, p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
+\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \thinspace p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
 $$
 
-其解为 $\delta = \lambda \phi(x)$，$\phi$ 由 $q_b \, p / g_0$ 在每层内积分两次得到，具有以下性质：
+其解为 $\delta = \lambda \phi(x)$， $\phi$ 由 $q_b \thinspace p / g_0$ 在每层内积分两次得到，具有以下性质：
 
 - 原始气压层上的比湿不变。
-- 当层内 $q_b \, p$ 为常数时，$\phi \propto s(1 - s)$，其中 $s$ 为层内相对位置。层越厚、水汽越多，调整量越大。
+- 当层内 $q_b \thinspace p$ 为常数时， $\phi \propto s(1 - s)$，其中 $s$ 为层内相对位置。层越厚、水汽越多，调整量越大。
 - 地面以下的层不调整。
 - $q$ 始终为正。
 
 **步骤 3**：用牛顿法由整层水汽总量条件求解 $\lambda$。比湿不超过液态水面饱和值（Buck, 1981；ECMWF, 2021）：
 
 $$
-e_{sat} = 6.1121 \exp\left(17.502 \, \frac{T - 273.16}{T - 32.19}\right)
+e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
 $$
 
 **步骤 4**：由静力平衡方程计算插入层的高度，并按原始层厚缩放。
@@ -310,12 +310,12 @@ $$
 
 设置 `vertical_level = "h"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$。
 
-**插值**（$h_k \ge h_{bottom}$）：
+**插值**（ $h_k \ge h_{bottom}$）：
 
 - 气压 $p$ 和水汽压 $e$ 随高度呈指数变化，采用对数线性插值
 - 温度 $T$ 随高度近似线性变化，采用线性插值
 
-**外推**（$h_k < h_{bottom}$，低于模型底层）：
+**外推**（ $h_k < h_{bottom}$，低于模型底层）：
 
 - 水汽压保持定值：
 
@@ -345,7 +345,7 @@ $$
 
 数值积分生成所有站点坐标和高度层上的三维 ZTD 数据。设置 `interp_to_site=True` 时将 ZTD 插值或外推至站点高程。
 
-**插值**（站点在相邻高度层之间，$h_{site} \ge h_{bottom}$）：
+**插值**（站点在相邻高度层之间， $h_{site} \ge h_{bottom}$）：
 
 采用对数线性插值。设 $h_i$ 和 $h_{i+1}$ 为包围站点的相邻高度层：
 
@@ -353,9 +353,9 @@ $$
 \ln \text{ZTD}(h_{site}) = \ln \text{ZTD}_i + \frac{h_{site} - h_i}{h_{i+1} - h_i} \cdot \left( \ln \text{ZTD}_{i+1} - \ln \text{ZTD}_i \right)
 $$
 
-采用 `integration_method="pressure"` 时，改用三次 Hermite 插值，斜率由折射率给出：$d\text{ZTD}/dh = -10^{-6} N$。
+采用 `integration_method="pressure"` 时，改用三次 Hermite 插值，斜率由折射率给出： $d\text{ZTD}/dh = -10^{-6} N$。
 
-**外推**（站点低于最低高度层，$h_{site} < h_{bottom}$）：
+**外推**（站点低于最低高度层， $h_{site} < h_{bottom}$）：
 
 1. 按上节方法外推底层气象参数到站点高度，计算站点折射率 $N_{site}$。
 2. 梯形积分外推层的延迟增量：

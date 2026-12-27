@@ -191,14 +191,14 @@ The hydrostatic component is proportional to the moist air density $\rho_m$. The
 **`"aparicio2026"`** (default): refractivity is computed from the densities of dry air $\rho_d$ and water vapor $\rho_w$ in kg/m^3 (Aparicio, 2026):
 
 $$
-N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \, \rho_d + A_w \, \rho_w
+N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \thinspace \rho_d + A_w \thinspace \rho_w
 $$
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-with $N_h \propto A_d (\rho_d + \rho_w)$ and $N_w \propto (A_w - A_d) \rho_w$. The dry air coefficient follows from the laboratory polarizabilities of N2, O2, Ar and CO2 (Schmidt and Moldover, 2003) and the atmospheric composition of 2026; the change since 2000 is less than 0.1 mm in ZTD.
+with $N_h \propto A_d (\rho_d + \rho_w)$ and $N_w \propto (A_w - A_d) \rho_w$. The dry air coefficient follows from the laboratory polarizabilities of N2, O2, Ar and CO2 (Schmidt and Moldover, 2003) and the atmospheric composition of 2026. It depends slightly on the composition: with that of 2000, ZTD differs by less than 0.1 mm.
 
 **`"rueger2002"` or custom constants** $(k_1, k_2, k_3)$:
 
@@ -227,7 +227,7 @@ Combined with the ideal gas law, $k_1$ of Rueger (2002) gives a dry air refracti
 ZTD is the sum of numerical integration through model layers and a top-level boundary condition:
 
 $$
-\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \, dh + \text{ZTD}_{top}
+\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
 $$
 
 The integration grid depends on the `vertical_level` setting:
@@ -238,16 +238,16 @@ The integration grid depends on the `vertical_level` setting:
 The integration method depends on the `integration_method` setting:
 
 - `"simpson"`: Integrates $N$ over height using Simpson's rule. The error grows with level spacing, since $N$ decreases exponentially rather than parabolically with height.
-- `"pressure"`: Integrates over pressure using the hydrostatic equation $dp = -\rho_m g \, dh$:
+- `"pressure"`: Integrates over pressure using the hydrostatic equation $dp = -\rho_m g \thinspace dh$:
 
 $$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \, g(\varphi, H)} \, dp + \text{ZTD}_{top}
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g(\varphi, H)} \thinspace dp + \text{ZTD}_{top}
 $$
 
 For the `"pressure"` method, the two components are integrated separately in each layer:
 
 - Hydrostatic: $N_h / \rho_m$ is nearly constant, so the delay depends on the air mass and gravity only, not on the temperature between levels. The integrand is linear in $\ln p$ within a layer, because gravity is nearly linear in height.
-- Wet: the integrand $y = 10^{-6} N_w \, p / (\rho_m g)$ is assumed to vary exponentially with $\ln p$, which gives the layer delay
+- Wet: the integrand $y = 10^{-6} N_w \thinspace p / (\rho_m g)$ is assumed to vary exponentially with $\ln p$, which gives the layer delay
 
 $$
 \Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln y_{i+1} - \ln y_i} \cdot \ln \frac{p_{i+1}}{p_i}
@@ -272,7 +272,7 @@ Products with few pressure levels do not contain the humidity variation between 
 **Known quantities**: the humidity $q_i$ at the original levels, and by definition of `tcwv`, with surface pressure $p_s$ (`sp`):
 
 $$
-\frac{1}{g_0} \int_0^{p_s} q \, dp = \text{tcwv}
+\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
 $$
 
 **Step 1**: Insert levels between the original levels so that the spacing in $x = \ln p$ does not exceed `resample_p`. The first guess $q_b$ and the temperature $T$ are obtained by interpolating $\ln q$ and $T$ linearly in $x$.
@@ -280,26 +280,26 @@ $$
 **Step 2**: These conditions do not determine the profile uniquely. Following the principle of constrained variational analysis (Zhang and Lin, 1997), the smallest adjustment that satisfies them is used. With $\delta(x) = \ln(q / q_b)$:
 
 $$
-\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{subject to} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \, e^{\delta} \, dp = \text{tcwv}
+\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{subject to} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \thinspace e^{\delta} \thinspace dp = \text{tcwv}
 $$
 
 The Euler-Lagrange equation with Lagrange multiplier $\lambda$, to first order in $\delta$, is:
 
 $$
-\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \, p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
+\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \thinspace p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
 $$
 
-The solution is $\delta = \lambda \phi(x)$, where $\phi$ follows from integrating $q_b \, p / g_0$ twice within each layer. It has these properties:
+The solution is $\delta = \lambda \phi(x)$, where $\phi$ follows from integrating $q_b \thinspace p / g_0$ twice within each layer. It has these properties:
 
 - Humidity at the original levels is unchanged.
-- In a layer with constant $q_b \, p$, $\phi \propto s(1 - s)$, where $s$ is the relative position in the layer. The adjustment is larger in thick and moist layers.
+- In a layer with constant $q_b \thinspace p$, $\phi \propto s(1 - s)$, where $s$ is the relative position in the layer. The adjustment is larger in thick and moist layers.
 - Layers below the surface are not adjusted.
 - $q$ is always positive.
 
 **Step 3**: Solve $\lambda$ from the column condition with Newton's method. Humidity is limited to saturation over liquid water (Buck, 1981; ECMWF, 2021):
 
 $$
-e_{sat} = 6.1121 \exp\left(17.502 \, \frac{T - 273.16}{T - 32.19}\right)
+e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
 $$
 
 **Step 4**: Compute heights of the inserted levels from the hydrostatic equation, scaled to the original layer thickness.
