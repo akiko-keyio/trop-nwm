@@ -165,33 +165,37 @@ $$
 
 设置 `tcwv_humidity_correction=True`（默认）且提供 `sp` 和 `tcwv` 时执行此步骤。
 
-**第一步**：在气压层之间插入新层， $\ln p$ 间隔不超过 0.05（约 400 m）。 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
+**第一步**：在气压层之间插入新层，用于表示两层之间的比湿。新层的 $\ln p$ 间隔不超过 0.05（约 400 m），其 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
 
-**第二步**：调整新层的比湿：
+**第二步**：调整新层的比湿，使水汽总量等于 `tcwv`。原始气压层的比湿由模式给出，保持不变。调整后的比湿为：
 
 $$
 q = q_b \exp(\lambda \phi)
 $$
 
-其中系数 $\lambda$ 由水汽总量确定（ $p_s$ 为地面气压 `sp`）：
+指数形式保证比湿为正。 $\phi$ 决定调整量在各高度的分配，系数 $\lambda$ 决定调整的大小。
+
+$\lambda$ 由水汽总量的定义求出，其中 $p_s$ 为地面气压 `sp`：
 
 $$
 \frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
 $$
 
-$\phi$ 为调整量的垂直分布，在原始气压层上为 0。满足上式的分布不唯一，采用约束变分法（Zhang and Lin, 1997），取变化最平缓的分布（一阶近似）：
+仅由水汽总量不能唯一确定 $\phi$。这里采用约束变分法（Zhang and Lin, 1997），在满足水汽总量的各种调整中，取随高度变化最平缓的一种，以免引入数据中没有的垂直结构。由此得到 $\phi$ 的方程（一阶近似），其边界条件为 $\phi$ 在原始气压层上等于 0：
 
 $$
 \frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad x = \ln p
 $$
 
-地面以下的层不调整。调整后的比湿不超过饱和比湿，饱和水汽压（hPa）为（Buck, 1981）：
+调整后的比湿不超过饱和比湿。饱和比湿由饱和水汽压 $e_{sat}$（hPa）计算（Buck, 1981）：
 
 $$
 e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
 $$
 
-**第三步**：由静力平衡方程计算新层的高度，原始气压层的高度不变。
+地面以下的层不计入水汽总量，不作调整。
+
+**第三步**：计算新层的高度。新层没有位势数据，其高度由静力平衡方程计算，原始气压层的高度不变。
 
 下图为 14 个气压层的实例（ERA5，波兰 Józefosław，2026-07-03 00 UTC）。修正前水汽总量偏小 1.6 kg/m^2，ZTD 偏小 10.2 mm；修正后 ZTD 误差为 0.2 mm。
 
@@ -241,13 +245,23 @@ $$
 
 ### 大气折射率
 
-总折射率为静力学和非静力学（湿）分量之和：
+大气折射率 $N$ 由干空气和水汽共同引起。计算 ZTD 时，将其分为静力学分量和非静力学（湿）分量（Davis et al., 1985）：
 
 $$
 N = N_h + N_w
 $$
 
-两个分量的计算公式通过参数 `refractive_index_constants` 设置：
+静力学分量 $N_h$ 与湿空气密度 $\rho_m$ 成正比。大气满足静力平衡，密度沿高度的积分由气压决定，因此静力学延迟可以由气压准确计算。湿分量 $N_w$ 为水汽引起的其余部分，取决于水汽压和温度。
+
+干空气、水汽和湿空气的密度由理想气体状态方程计算：
+
+$$
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+其中 $R_d = 287.0597$ J/(kg K) 和 $R_v = 461.5250$ J/(kg K) 分别为干空气和水汽的气体常数（ECMWF, 2021）。
+
+$N_h$ 和 $N_w$ 有以下计算公式，通过参数 `refractive_index_constants` 选择：
 
 | 设置 | 公式 |
 |------|------|
@@ -255,70 +269,81 @@ $$
 | `refractive_index_constants="rueger2002"` | [Rueger (2002)](#rueger-2002) |
 | `refractive_index_constants=(k1, k2, k3)` | [自定义常数](#自定义常数) |
 
-Aparicio (2026) 与 Rueger (2002) 依据的测量数据不同，后者的 ZTD 约大 1.5 mm。
+前两种公式依据的实验室测量数据不同，Rueger (2002) 的 ZTD 约大 1.5 mm。
 
 #### Aparicio (2026)
 
-设置 `refractive_index_constants="aparicio2026"`（默认）时使用。气体的折射率与密度成正比，因此该公式由干空气密度 $\rho_d$ 和水汽密度 $\rho_w$ 计算折射率：
+设置 `refractive_index_constants="aparicio2026"`（默认）时使用。
+
+气体的折射率由分子在电磁场中的极化引起，与密度近似成正比。因此，该公式直接由干空气和水汽的密度计算折射率：
 
 $$
-N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+N = c \thinspace (A_d \rho_d + A_w \rho_w)
 $$
 
-其中 $\rho_m$ 为湿空气密度。各密度由理想气体状态方程计算（ $R_d = 287.0597$ J/(kg K)， $R_v = 461.5250$ J/(kg K)）：
-
-$$
-\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
-$$
-
-$A_d$ 和 $A_w$ 为干空气和水汽单位密度的折射率（m^3/kg），由实验室测量值确定：
+其中 $A_d$ 和 $A_w$ 为干空气和水汽单位密度的折射率（m^3/kg），由实验室测量确定，随温度变化：
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-$c$ 为密度的二阶修正：
+$c$ 为密度较大时偏离正比关系的修正，在地面附近约为 1.00005：
 
 $$
 c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
 $$
 
+将 $\rho_d = \rho_m - \rho_w$ 代入，得到静力学分量和湿分量：
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+$$
+
 #### Rueger (2002)
 
-设置 `refractive_index_constants="rueger2002"` 时使用。该公式由气压和温度计算折射率：
+设置 `refractive_index_constants="rueger2002"` 时使用。
+
+该公式由气压、水汽压和温度计算折射率：
 
 $$
 N = k_1 \frac{p - e}{T} + k_2 \frac{e}{T} + k_3 \frac{e}{T^2}
 $$
 
-将其分为静力学和湿分量：
-
-$$
-N_h = k_1 Z_d R_d \rho_m
-$$
-
-$$
-N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
-$$
-
-其中 $Z_d$ 为干空气的压缩因子。 $k_1$ 由真实空气测得，而 $\rho_m$ 按理想气体计算，乘以 $Z_d$ 使两者一致（Healy, 2009）。 $Z_d$ 由 Owens (1967) 的公式计算（Kleijer, 2004，式 4.31），取 $p = 1013.25$ hPa， $T = 273.15$ K：
-
-$$
-Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
-$$
+三项依次为干空气的贡献、水汽分子诱导偶极矩的贡献和水汽分子永久偶极矩的贡献。常数由实验测定：
 
 | 常数 | 值 | 单位 | 来源 |
 |------|------|------|------|
 | $k_1$ | 77.689 | K/hPa | Rueger (2002) |
 | $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
-| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
-| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
-| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+
+**第一步**：修正 $k_1$。 $k_1$ 由真实空气测得，而本程序的密度按理想气体计算。在测定 $k_1$ 的标准状态（1013.25 hPa，273.15 K）下，真实空气的密度比理想气体大 0.0588%。直接使用 $k_1$ 会使单位密度的折射率偏大相同的比例，ZTD 约偏大 1.3 mm。因此将 $k_1$ 乘以干空气的压缩因子 $Z_d$，即理想气体密度与真实密度之比（Healy, 2009）：
+
+$$
+\tilde{k}_1 = k_1 Z_d
+$$
+
+$Z_d$ 由 Owens (1967) 的公式计算（Kleijer, 2004，式 4.31），其中 $p$ 的单位为 hPa：
+
+$$
+Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+代入标准状态，得 $Z_d = 1 / 1.000588$。干空气单位密度的折射率几乎不随气压和温度变化，因此各高度使用同一个 $\tilde{k}_1$。
+
+**第二步**：将折射率分为静力学分量和湿分量。将 $(p - e) / T = R_d (\rho_m - \rho_w)$ 代入干空气项，与 $\rho_m$ 成正比的部分为 $N_h$，其余为 $N_w$：
+
+$$
+N_h = \tilde{k}_1 R_d \rho_m
+$$
+
+$$
+N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - \tilde{k}_1 \frac{R_d}{R_v}
+$$
 
 #### 自定义常数
 
-设置 `refractive_index_constants=(k1, k2, k3)` 时使用。公式与 Rueger (2002) 相同，取 $Z_d = 1$：
+设置 `refractive_index_constants=(k1, k2, k3)` 时使用。公式与 Rueger (2002) 相同，但不修正 $k_1$，即 $Z_d = 1$：
 
 ```python
 # 例：使用 Bevis et al. (1994) 的常数 (k1, k2, k3)
@@ -345,25 +370,25 @@ $$
 
 #### 对气压积分
 
-设置 `vertical_coordinate="pressure"`（默认）时使用。以气压层为节点，由静力平衡方程 $dh = -dp / (\rho_m g)$ 转换为对气压积分：
+设置 `vertical_coordinate="pressure"`（默认）时使用。静力平衡方程 $dh = -dp / (\rho_m g)$ 将对高度的积分转换为对气压的积分：
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-静力学分量 $f$ 在层内随 $\ln p$ 线性变化：
+该积分以气压层为节点逐层计算。由于 $N_h$ 与 $\rho_m$ 成正比，静力学分量的被积函数 $f$ 随高度变化很小，层间距较大时仍能准确积分。设 $f$ 在层内随 $\ln p$ 线性变化，则第 $i$ 层与第 $i+1$ 层之间的静力学延迟为：
 
 $$
 \Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
 $$
 
-湿分量 $y$ 在层内随 $\ln p$ 指数变化：
+水汽随高度近似按指数递减，因此设湿分量 $y$ 在层内随 $\ln p$ 按指数变化，湿延迟为：
 
 $$
 \Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
 $$
 
-正高 $H$ 处的重力为：
+式中正高 $H$ 处的重力为：
 
 $$
 g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2

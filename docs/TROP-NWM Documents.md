@@ -165,33 +165,37 @@ ZTD is most accurate when computed from model-level data. These data are large, 
 
 This step is applied with `tcwv_humidity_correction=True` (default) if `sp` and `tcwv` are provided.
 
-**Step 1**: Insert levels between the pressure levels, spaced by at most 0.05 in $\ln p$ (about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
+**Step 1**: Insert levels between the pressure levels to represent the humidity between them. The spacing in $\ln p$ is at most 0.05 (about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
 
-**Step 2**: Adjust the humidity at the inserted levels:
+**Step 2**: Adjust the humidity at the inserted levels so that total water vapor equals `tcwv`. The humidity at the original levels is given by the model and is kept. The adjusted humidity is:
 
 $$
 q = q_b \exp(\lambda \phi)
 $$
 
-where the coefficient $\lambda$ is determined by total water vapor ($p_s$ is the surface pressure `sp`):
+The exponential form keeps humidity positive. $\phi$ determines how the adjustment is distributed over height, and the coefficient $\lambda$ determines its size.
+
+$\lambda$ is solved from the definition of total water vapor, where $p_s$ is the surface pressure `sp`:
 
 $$
 \frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
 $$
 
-$\phi$ is the vertical distribution of the adjustment and is 0 at the original levels. The distribution is not unique. The smoothest one is used, following constrained variational analysis (Zhang and Lin, 1997), to first order:
+Total water vapor alone does not determine $\phi$ uniquely. Constrained variational analysis (Zhang and Lin, 1997) is used: among all adjustments that give the required total, the one that varies most smoothly with height is taken, so that no vertical structure absent from the data is introduced. This gives the equation of $\phi$ (to first order), with the boundary condition that $\phi$ is 0 at the original levels:
 
 $$
 \frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad x = \ln p
 $$
 
-Layers below the surface are not adjusted. The adjusted humidity is limited to saturation, with the saturation vapor pressure in hPa (Buck, 1981):
+The adjusted humidity is limited to saturation, computed from the saturation vapor pressure $e_{sat}$ in hPa (Buck, 1981):
 
 $$
 e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
 $$
 
-**Step 3**: Compute the heights of the inserted levels from the hydrostatic equation. The heights of the original levels are kept.
+Layers below the surface do not contribute to total water vapor and are not adjusted.
+
+**Step 3**: Compute the heights of the inserted levels. These levels have no geopotential data, so their heights are computed from the hydrostatic equation. The heights of the original levels are kept.
 
 The figure shows an example with 14 pressure levels (ERA5, Józefosław, Poland, 2026-07-03 00 UTC). Before the correction, total water vapor is 1.6 kg/m^2 and ZTD 10.2 mm too small. After the correction, the ZTD error is 0.2 mm.
 
@@ -241,13 +245,23 @@ $$
 
 ### Atmospheric Refractivity
 
-Total refractivity is the sum of hydrostatic and non-hydrostatic (wet) components:
+Atmospheric refractivity $N$ is caused by dry air and water vapor. For the computation of ZTD, it is separated into hydrostatic and non-hydrostatic (wet) components (Davis et al., 1985):
 
 $$
 N = N_h + N_w
 $$
 
-The formula of the two components is set by the parameter `refractive_index_constants`:
+The hydrostatic component $N_h$ is proportional to the density of moist air $\rho_m$. The atmosphere is in hydrostatic equilibrium, so the integral of density over height is determined by pressure, and the hydrostatic delay can be computed accurately from pressure. The wet component $N_w$ is the remaining contribution of water vapor and depends on water vapor pressure and temperature.
+
+The densities of dry air, water vapor and moist air are computed with the ideal gas law:
+
+$$
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+where $R_d = 287.0597$ J/(kg K) and $R_v = 461.5250$ J/(kg K) are the gas constants of dry air and water vapor (ECMWF, 2021).
+
+The formula for $N_h$ and $N_w$ is selected by the parameter `refractive_index_constants`:
 
 | Setting | Formula |
 |---------|---------|
@@ -255,70 +269,81 @@ The formula of the two components is set by the parameter `refractive_index_cons
 | `refractive_index_constants="rueger2002"` | [Rueger (2002)](#rueger-2002) |
 | `refractive_index_constants=(k1, k2, k3)` | [Custom constants](#custom-constants) |
 
-Aparicio (2026) and Rueger (2002) are based on different measurements. ZTD with the latter is about 1.5 mm larger.
+The first two formulas are based on different laboratory measurements. ZTD with Rueger (2002) is about 1.5 mm larger.
 
 #### Aparicio (2026)
 
-Used with `refractive_index_constants="aparicio2026"` (default). The refractivity of a gas is proportional to its density. The formula therefore computes refractivity from the densities of dry air $\rho_d$ and water vapor $\rho_w$:
+Used with `refractive_index_constants="aparicio2026"` (default).
+
+The refractivity of a gas is caused by the polarization of its molecules in the electromagnetic field and is approximately proportional to density. The formula therefore computes refractivity directly from the densities of dry air and water vapor:
 
 $$
-N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+N = c \thinspace (A_d \rho_d + A_w \rho_w)
 $$
 
-where $\rho_m$ is the density of moist air. The densities are computed with the ideal gas law ($R_d = 287.0597$ J/(kg K), $R_v = 461.5250$ J/(kg K)):
-
-$$
-\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
-$$
-
-$A_d$ and $A_w$ are the refractivities per unit density of dry air and water vapor (m^3/kg), determined from laboratory measurements:
+where $A_d$ and $A_w$ are the refractivities per unit density of dry air and water vapor (m^3/kg). They are determined from laboratory measurements and depend on temperature:
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-$c$ is a second-order correction in density:
+$c$ corrects the departure from proportionality at higher density and is about 1.00005 near the surface:
 
 $$
 c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
 $$
 
+Substituting $\rho_d = \rho_m - \rho_w$ gives the hydrostatic and wet components:
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+$$
+
 #### Rueger (2002)
 
-Used with `refractive_index_constants="rueger2002"`. The formula computes refractivity from pressure and temperature:
+Used with `refractive_index_constants="rueger2002"`.
+
+The formula computes refractivity from pressure, water vapor pressure and temperature:
 
 $$
 N = k_1 \frac{p - e}{T} + k_2 \frac{e}{T} + k_3 \frac{e}{T^2}
 $$
 
-It is separated into hydrostatic and wet components:
-
-$$
-N_h = k_1 Z_d R_d \rho_m
-$$
-
-$$
-N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
-$$
-
-where $Z_d$ is the compressibility factor of dry air. $k_1$ was measured in real air, whereas $\rho_m$ is the density of an ideal gas; multiplying by $Z_d$ makes the two consistent (Healy, 2009). $Z_d$ is computed with the formula of Owens (1967) (Kleijer, 2004, Eq. 4.31) for $p = 1013.25$ hPa and $T = 273.15$ K:
-
-$$
-Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
-$$
+The three terms are the contributions of dry air, of the induced dipole moment of water vapor and of the permanent dipole moment of water vapor. The constants are determined from measurements:
 
 | Constant | Value | Unit | Source |
 |----------|-------|------|--------|
 | $k_1$ | 77.689 | K/hPa | Rueger (2002) |
 | $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
-| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
-| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
-| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+
+**Step 1**: Correct $k_1$. $k_1$ was measured in real air, whereas densities are computed here for an ideal gas. At the standard state to which $k_1$ refers (1013.25 hPa, 273.15 K), real air is 0.0588% denser than an ideal gas. Without a correction, the refractivity per unit density is too large by the same proportion, and ZTD is about 1.3 mm too large. $k_1$ is therefore multiplied by the compressibility factor of dry air $Z_d$, the ratio of ideal-gas density to real density (Healy, 2009):
+
+$$
+\tilde{k}_1 = k_1 Z_d
+$$
+
+$Z_d$ is computed with the formula of Owens (1967) (Kleijer, 2004, Eq. 4.31), with $p$ in hPa:
+
+$$
+Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+At the standard state, $Z_d = 1 / 1.000588$. The refractivity per unit density of dry air is almost independent of pressure and temperature, so the same $\tilde{k}_1$ is used at all heights.
+
+**Step 2**: Separate refractivity into hydrostatic and wet components. Substituting $(p - e) / T = R_d (\rho_m - \rho_w)$ in the dry air term, the part proportional to $\rho_m$ is $N_h$ and the rest is $N_w$:
+
+$$
+N_h = \tilde{k}_1 R_d \rho_m
+$$
+
+$$
+N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - \tilde{k}_1 \frac{R_d}{R_v}
+$$
 
 #### Custom constants
 
-Used with `refractive_index_constants=(k1, k2, k3)`. The formula is that of Rueger (2002) with $Z_d = 1$:
+Used with `refractive_index_constants=(k1, k2, k3)`. The formula is that of Rueger (2002) without the correction of $k_1$, i.e. $Z_d = 1$:
 
 ```python
 # Example: Bevis et al. (1994) constants (k1, k2, k3)
@@ -345,25 +370,25 @@ If pressure levels below the surface have missing values, `vertical_coordinate="
 
 #### Integration over pressure
 
-Used with `vertical_coordinate="pressure"` (default). The pressure levels are the nodes. The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral to pressure:
+Used with `vertical_coordinate="pressure"` (default). The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral over height to an integral over pressure:
 
 $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-The hydrostatic component $f$ is linear in $\ln p$ within a layer:
+The integral is computed layer by layer with the pressure levels as nodes. Because $N_h$ is proportional to $\rho_m$, the hydrostatic integrand $f$ varies little with height and is integrated accurately even for widely spaced levels. With $f$ linear in $\ln p$ within a layer, the hydrostatic delay between levels $i$ and $i+1$ is:
 
 $$
 \Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
 $$
 
-The wet component $y$ is exponential in $\ln p$ within a layer:
+Water vapor decreases approximately exponentially with height. With the wet component $y$ exponential in $\ln p$ within a layer, the wet delay is:
 
 $$
 \Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
 $$
 
-Gravity at orthometric height $H$ is:
+where gravity at orthometric height $H$ is:
 
 $$
 g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
