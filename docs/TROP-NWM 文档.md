@@ -83,6 +83,19 @@ ZTDNWMGenerator(
 
 ## 计算方法
 
+计算步骤和对应的参数如下，表中为参数的默认设置：
+
+| 步骤 | 计算内容 | 参数 |
+|------|------|------|
+| 1 | 水平插值：将气压层数据插值到站点经纬度 | `horizontal_interpolation_method="linear"` |
+| 2 | [高程系统转换](#高程系统转换)：将位势转换为椭球高 | `egm_type="egm96-5"` |
+| 3 | [水汽压计算](#水汽压计算) | - |
+| 4 | [比湿修正](#比湿修正)：用整层水汽总量修正气压层之间的比湿 | `tcwv_humidity_correction=True` |
+| 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `vertical_coordinate="height"` |
+| 6 | [大气折射率](#大气折射率) | `refractive_index_constants="aparicio2026"` |
+| 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `vertical_coordinate="pressure"` |
+| 8 | [对流层延迟垂直插值与外推](#对流层延迟垂直插值与外推)：将 ZTD 插值到站点高程 | `interp_to_site=True` |
+
 ### 高程系统转换
 
 NWM 提供位势，需转换为椭球高。转换路径为：
@@ -132,7 +145,7 @@ $$
 h = H + N
 $$
 
-其中 $N$ 为大地水准面差距，使用 EGM96 模型计算，以保持与 ECMWF IFS 模式定义一致。
+其中 $N$ 为大地水准面差距，由参数 `egm_type` 指定的模型计算。默认 `egm_type="egm96-5"`（EGM96），与 ECMWF IFS 模式定义一致。
 
 ### 水汽压计算
 
@@ -149,6 +162,8 @@ $$
 由模式层数据计算 ZTD 精度最高，但模式层数据量大，公开产品大多只提供由模式层插值得到的气压层数据：ERA5 为 37 层，GFS 为 33 层，HRES 和 ENS 仅 14 层。层数较少时，气压层数据不能准确反映比湿的垂直变化，湿延迟的误差随之增大。
 
 `tcwv` 由模式对全部模式层的比湿积分得到，不受气压层数影响。湿延迟与水汽总量近似成正比（Bevis et al., 1994），因此以 `tcwv` 为约束，修正气压层之间的比湿。
+
+设置 `tcwv_humidity_correction=True`（默认）且提供 `sp` 和 `tcwv` 时执行此步骤。
 
 **第一步**：在气压层之间插入新层， $\ln p$ 间隔不超过 0.05（约 400 m）。 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
 
@@ -189,120 +204,9 @@ $$
 | 14 | 5.6 mm | 1.1 mm |
 | 37 | 1.3 mm | 1.0 mm |
 
-### 大气折射率
-
-总折射率为静力学和非静力学（湿）分量之和：
-
-$$
-N = N_h + N_w
-$$
-
-公式由 `refractive_index_constants` 选择，密度按理想气体计算：
-
-$$
-\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
-$$
-
-其中 $\rho_d$、 $\rho_w$、 $\rho_m$ 分别为干空气、水汽和湿空气密度。
-
-**`"aparicio2026"`**（默认）：由密度计算（Aparicio, 2026）：
-
-$$
-N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
-$$
-
-$$
-A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
-$$
-
-$$
-c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
-$$
-
-其中 $A_d$ 和 $A_w$ 为干空气和水汽单位密度的折射率（m^3/kg），由实验室测量值确定； $c$ 为密度的二阶修正。
-
-**`"rueger2002"`**：由气压和温度计算（Rueger, 2002）：
-
-$$
-N_h = k_1 Z_d R_d \rho_m
-$$
-
-$$
-N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
-$$
-
-其中 $Z_d$ 为干空气的压缩因子。 $k_1$ 由真实空气测得，而密度按理想气体计算，乘以 $Z_d$ 使两者一致（Healy, 2009）。 $Z_d$ 由 Owens (1967) 的公式计算（Kleijer, 2004，式 4.31），取 $p = 1013.25$ hPa， $T = 273.15$ K：
-
-$$
-Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
-$$
-
-| 常数 | 值 | 单位 | 来源 |
-|------|------|------|------|
-| $k_1$ | 77.689 | K/hPa | Rueger (2002) |
-| $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
-| $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
-| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
-| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
-| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
-
-两种公式依据的测量数据不同，`"rueger2002"` 的 ZTD 约大 1.5 mm。
-
-**`(k1, k2, k3)`**：自定义常数，公式与 `"rueger2002"` 相同，取 $Z_d = 1$：
-
-```python
-# 例：使用 Bevis et al. (1994) 的常数 (k1, k2, k3)
-custom = (77.60, 70.40, 373900.0)
-zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
-```
-
-### 数值积分与边界条件
-
-ZTD 由模型层内的数值积分和模型顶层以上的边界条件两部分组成：
-
-$$
-\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
-$$
-
-积分的垂直坐标由 `vertical_coordinate` 选择。
-
-**`"pressure"`**（默认）：以气压层为节点，由静力平衡方程 $dh = -dp / (\rho_m g)$ 转换为对气压积分：
-
-$$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
-$$
-
-静力学分量 $f$ 在层内随 $\ln p$ 线性变化：
-
-$$
-\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
-$$
-
-湿分量 $y$ 在层内随 $\ln p$ 指数变化：
-
-$$
-\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
-$$
-
-正高 $H$ 处的重力为：
-
-$$
-g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
-$$
-
-**`"height"`**：先将气象参数重采样到固定间隔的椭球高网格（间隔由 `resample_h` 指定），然后用 Simpson 法对高度积分。地面以下的气压层为缺测值时，须采用此方式。
-
-顶层 ZTD 仅考虑静力学延迟 ZHD，采用 Davis 改进的 Saastamoinen 模型：
-
-$$
-\text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
-$$
-
-其中 $p$ 为气压（hPa）， $\varphi$ 为纬度（rad）， $h$ 为椭球高（m）。
-
 ### 气象参数垂直插值和外推
 
-设置 `vertical_coordinate="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$。
+设置 `vertical_coordinate="height"` 时执行此步骤。将原始气压层上的气象参数 $(T, p, e)$ 重采样到等间距椭球高网格 $h_k$，网格的最低、最高高度和间隔由 `resample_h=(h_min, h_max, interval)` 设置。
 
 **插值**（ $h_k \ge h_{bottom}$）：
 
@@ -335,6 +239,150 @@ $$
 T_{mv} = 0.5(T_{bottom} + T) + 0.12 \cdot e_{bottom}
 $$
 
+### 大气折射率
+
+总折射率为静力学和非静力学（湿）分量之和：
+
+$$
+N = N_h + N_w
+$$
+
+两个分量的计算公式通过参数 `refractive_index_constants` 设置：
+
+| 设置 | 公式 |
+|------|------|
+| `refractive_index_constants="aparicio2026"`（默认） | [Aparicio (2026)](#aparicio-2026) |
+| `refractive_index_constants="rueger2002"` | [Rueger (2002)](#rueger-2002) |
+| `refractive_index_constants=(k1, k2, k3)` | [自定义常数](#自定义常数) |
+
+Aparicio (2026) 与 Rueger (2002) 依据的测量数据不同，后者的 ZTD 约大 1.5 mm。
+
+#### Aparicio (2026)
+
+设置 `refractive_index_constants="aparicio2026"`（默认）时使用。气体的折射率与密度成正比，因此该公式由干空气密度 $\rho_d$ 和水汽密度 $\rho_w$ 计算折射率：
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+$$
+
+其中 $\rho_m$ 为湿空气密度。各密度由理想气体状态方程计算（ $R_d = 287.0597$ J/(kg K)， $R_v = 461.5250$ J/(kg K)）：
+
+$$
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+$A_d$ 和 $A_w$ 为干空气和水汽单位密度的折射率（m^3/kg），由实验室测量值确定：
+
+$$
+A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
+$$
+
+$c$ 为密度的二阶修正：
+
+$$
+c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
+$$
+
+#### Rueger (2002)
+
+设置 `refractive_index_constants="rueger2002"` 时使用。该公式由气压和温度计算折射率：
+
+$$
+N = k_1 \frac{p - e}{T} + k_2 \frac{e}{T} + k_3 \frac{e}{T^2}
+$$
+
+将其分为静力学和湿分量：
+
+$$
+N_h = k_1 Z_d R_d \rho_m
+$$
+
+$$
+N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
+$$
+
+其中 $Z_d$ 为干空气的压缩因子。 $k_1$ 由真实空气测得，而 $\rho_m$ 按理想气体计算，乘以 $Z_d$ 使两者一致（Healy, 2009）。 $Z_d$ 由 Owens (1967) 的公式计算（Kleijer, 2004，式 4.31），取 $p = 1013.25$ hPa， $T = 273.15$ K：
+
+$$
+Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+| 常数 | 值 | 单位 | 来源 |
+|------|------|------|------|
+| $k_1$ | 77.689 | K/hPa | Rueger (2002) |
+| $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
+| $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
+| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
+| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
+| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+
+#### 自定义常数
+
+设置 `refractive_index_constants=(k1, k2, k3)` 时使用。公式与 Rueger (2002) 相同，取 $Z_d = 1$：
+
+```python
+# 例：使用 Bevis et al. (1994) 的常数 (k1, k2, k3)
+custom = (77.60, 70.40, 373900.0)
+zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
+```
+
+### 数值积分与边界条件
+
+ZTD 由模型层内的数值积分和模型顶层以上的边界条件两部分组成：
+
+$$
+\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
+$$
+
+积分方式通过参数 `vertical_coordinate` 设置：
+
+| 设置 | 积分方式 |
+|------|------|
+| `vertical_coordinate="pressure"`（默认） | [对气压积分](#对气压积分) |
+| `vertical_coordinate="height"` | [对高度积分](#对高度积分) |
+
+地面以下的气压层为缺测值时，须设置 `vertical_coordinate="height"`。
+
+#### 对气压积分
+
+设置 `vertical_coordinate="pressure"`（默认）时使用。以气压层为节点，由静力平衡方程 $dh = -dp / (\rho_m g)$ 转换为对气压积分：
+
+$$
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
+$$
+
+静力学分量 $f$ 在层内随 $\ln p$ 线性变化：
+
+$$
+\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
+$$
+
+湿分量 $y$ 在层内随 $\ln p$ 指数变化：
+
+$$
+\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
+$$
+
+正高 $H$ 处的重力为：
+
+$$
+g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
+$$
+
+#### 对高度积分
+
+设置 `vertical_coordinate="height"` 时使用。先将气象参数[重采样到等间距椭球高网格](#气象参数垂直插值和外推)，再用 Simpson 法对高度积分。
+
+#### 顶层以上的延迟
+
+顶层 ZTD 仅考虑静力学延迟 ZHD，采用 Davis 改进的 Saastamoinen 模型：
+
+$$
+\text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
+$$
+
+其中 $p$ 为气压（hPa）， $\varphi$ 为纬度（rad）， $h$ 为椭球高（m）。
+
 ### 对流层延迟垂直插值与外推
 
 数值积分生成所有站点坐标和高度层上的三维 ZTD 数据。设置 `interp_to_site=True` 时将 ZTD 插值或外推至站点高程。
@@ -351,7 +399,7 @@ $$
 
 **外推**（站点低于最低高度层， $h_{site} < h_{bottom}$）：
 
-1. 按上节方法外推底层气象参数到站点高度，计算站点折射率 $N_{site}$。
+1. 按[气象参数外推](#气象参数垂直插值和外推)的方法将底层气象参数外推到站点高度，计算站点折射率 $N_{site}$。
 2. 梯形积分外推层的延迟增量：
 
 $$

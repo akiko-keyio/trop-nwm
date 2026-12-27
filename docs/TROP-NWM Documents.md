@@ -83,6 +83,19 @@ For ensemble products (e.g., EDA with multiple members), the output includes an 
 
 ## Computational Methodology
 
+The computation steps and the corresponding parameters, with their default settings:
+
+| Step | Computation | Parameter |
+|------|-------------|-----------|
+| 1 | Horizontal interpolation of pressure-level data to the station coordinates | `horizontal_interpolation_method="linear"` |
+| 2 | [Height system conversion](#height-system-conversion): geopotential to ellipsoidal height | `egm_type="egm96-5"` |
+| 3 | [Water vapor pressure](#water-vapor-pressure) | - |
+| 4 | [Humidity correction](#humidity-correction) between the pressure levels with total column water vapor | `tcwv_humidity_correction=True` |
+| 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `vertical_coordinate="height"` |
+| 6 | [Atmospheric refractivity](#atmospheric-refractivity) | `refractive_index_constants="aparicio2026"` |
+| 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `vertical_coordinate="pressure"` |
+| 8 | [ZTD vertical interpolation and extrapolation](#ztd-vertical-interpolation-and-extrapolation) to the station altitude | `interp_to_site=True` |
+
 ### Height System Conversion
 
 NWM data provides geopotential, which must be converted to ellipsoidal height. The conversion path is:
@@ -132,7 +145,7 @@ $$
 h = H + N
 $$
 
-where $N$ is the geoid undulation from the EGM96 model, consistent with the ECMWF IFS model definition.
+where $N$ is the geoid undulation from the model set by the parameter `egm_type`. The default `egm_type="egm96-5"` (EGM96) is consistent with the ECMWF IFS model definition.
 
 ### Water Vapor Pressure
 
@@ -149,6 +162,8 @@ where $\epsilon = R_d / R_v \approx 0.622$ is the ratio of dry air to water vapo
 ZTD is most accurate when computed from model-level data. These data are large, and most public products provide only pressure-level data interpolated from the model levels: 37 levels for ERA5, 33 for GFS, and only 14 for HRES and ENS. With few levels, pressure-level data do not resolve the vertical variation of humidity, and the error of the wet delay increases.
 
 `tcwv` is integrated by the model over all model levels and does not depend on the number of pressure levels. The wet delay is approximately proportional to total water vapor (Bevis et al., 1994). The humidity between the pressure levels is therefore corrected with `tcwv` as the constraint.
+
+This step is applied with `tcwv_humidity_correction=True` (default) if `sp` and `tcwv` are provided.
 
 **Step 1**: Insert levels between the pressure levels, spaced by at most 0.05 in $\ln p$ (about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
 
@@ -189,120 +204,9 @@ The table gives the RMS error of ZTD at about 3000 stations in Europe for 7 epoc
 | 14 | 5.6 mm | 1.1 mm |
 | 37 | 1.3 mm | 1.0 mm |
 
-### Atmospheric Refractivity
-
-Total refractivity is the sum of hydrostatic and non-hydrostatic (wet) components:
-
-$$
-N = N_h + N_w
-$$
-
-The formula is selected by `refractive_index_constants`. Densities are those of an ideal gas:
-
-$$
-\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
-$$
-
-where $\rho_d$, $\rho_w$ and $\rho_m$ are the densities of dry air, water vapor and moist air.
-
-**`"aparicio2026"`** (default): computed from density (Aparicio, 2026):
-
-$$
-N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
-$$
-
-$$
-A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
-$$
-
-$$
-c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
-$$
-
-where $A_d$ and $A_w$ are the refractivities per unit density of dry air and water vapor (m^3/kg), determined from laboratory measurements, and $c$ is a second-order correction in density.
-
-**`"rueger2002"`**: computed from pressure and temperature (Rueger, 2002):
-
-$$
-N_h = k_1 Z_d R_d \rho_m
-$$
-
-$$
-N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
-$$
-
-where $Z_d$ is the compressibility factor of dry air. $k_1$ was measured in real air, whereas the densities are those of an ideal gas; multiplying by $Z_d$ makes the two consistent (Healy, 2009). $Z_d$ is computed with the formula of Owens (1967) (Kleijer, 2004, Eq. 4.31) for $p = 1013.25$ hPa and $T = 273.15$ K:
-
-$$
-Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
-$$
-
-| Constant | Value | Unit | Source |
-|----------|-------|------|--------|
-| $k_1$ | 77.689 | K/hPa | Rueger (2002) |
-| $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
-| $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
-| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
-| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
-| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
-
-The two formulas are based on different measurements. ZTD with `"rueger2002"` is about 1.5 mm larger.
-
-**`(k1, k2, k3)`**: custom constants, with the formula of `"rueger2002"` and $Z_d = 1$:
-
-```python
-# Example: Bevis et al. (1994) constants (k1, k2, k3)
-custom = (77.60, 70.40, 373900.0)
-zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
-```
-
-### Numerical Integration and Boundary Conditions
-
-ZTD is the sum of numerical integration through model layers and a top-level boundary condition:
-
-$$
-\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
-$$
-
-The vertical coordinate of the integration is selected by `vertical_coordinate`.
-
-**`"pressure"`** (default): uses the pressure levels as nodes. The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral to pressure:
-
-$$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
-$$
-
-The hydrostatic component $f$ is linear in $\ln p$ within a layer:
-
-$$
-\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
-$$
-
-The wet component $y$ is exponential in $\ln p$ within a layer:
-
-$$
-\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
-$$
-
-Gravity at orthometric height $H$ is:
-
-$$
-g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
-$$
-
-**`"height"`**: resamples meteorological parameters to a uniform ellipsoidal height grid (with `resample_h` spacing) and integrates over height with Simpson's rule. It is required if pressure levels below the surface have missing values.
-
-The top-level ZTD uses the Davis-modified Saastamoinen model for hydrostatic delay:
-
-$$
-\text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
-$$
-
-where $p$ is pressure (hPa), $\varphi$ is latitude (rad), and $h$ is ellipsoidal height (m).
-
 ### Meteorological Parameter Extrapolation
 
-When `vertical_coordinate="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$.
+When `vertical_coordinate="height"`, meteorological parameters $(T, p, e)$ are resampled from the original pressure levels to a uniform height grid $h_k$. The lowest height, highest height and spacing of the grid are set by `resample_h=(h_min, h_max, interval)`.
 
 **Interpolation** ($h_k \ge h_{bottom}$):
 
@@ -335,6 +239,150 @@ $$
 T_{mv} = 0.5(T_{bottom} + T) + 0.12 \cdot e_{bottom}
 $$
 
+### Atmospheric Refractivity
+
+Total refractivity is the sum of hydrostatic and non-hydrostatic (wet) components:
+
+$$
+N = N_h + N_w
+$$
+
+The formula of the two components is set by the parameter `refractive_index_constants`:
+
+| Setting | Formula |
+|---------|---------|
+| `refractive_index_constants="aparicio2026"` (default) | [Aparicio (2026)](#aparicio-2026) |
+| `refractive_index_constants="rueger2002"` | [Rueger (2002)](#rueger-2002) |
+| `refractive_index_constants=(k1, k2, k3)` | [Custom constants](#custom-constants) |
+
+Aparicio (2026) and Rueger (2002) are based on different measurements. ZTD with the latter is about 1.5 mm larger.
+
+#### Aparicio (2026)
+
+Used with `refractive_index_constants="aparicio2026"` (default). The refractivity of a gas is proportional to its density. The formula therefore computes refractivity from the densities of dry air $\rho_d$ and water vapor $\rho_w$:
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w
+$$
+
+where $\rho_m$ is the density of moist air. The densities are computed with the ideal gas law ($R_d = 287.0597$ J/(kg K), $R_v = 461.5250$ J/(kg K)):
+
+$$
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+$A_d$ and $A_w$ are the refractivities per unit density of dry air and water vapor (m^3/kg), determined from laboratory measurements:
+
+$$
+A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
+$$
+
+$c$ is a second-order correction in density:
+
+$$
+c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
+$$
+
+#### Rueger (2002)
+
+Used with `refractive_index_constants="rueger2002"`. The formula computes refractivity from pressure and temperature:
+
+$$
+N = k_1 \frac{p - e}{T} + k_2 \frac{e}{T} + k_3 \frac{e}{T^2}
+$$
+
+It is separated into hydrostatic and wet components:
+
+$$
+N_h = k_1 Z_d R_d \rho_m
+$$
+
+$$
+N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 Z_d \frac{R_d}{R_v}
+$$
+
+where $Z_d$ is the compressibility factor of dry air. $k_1$ was measured in real air, whereas $\rho_m$ is the density of an ideal gas; multiplying by $Z_d$ makes the two consistent (Healy, 2009). $Z_d$ is computed with the formula of Owens (1967) (Kleijer, 2004, Eq. 4.31) for $p = 1013.25$ hPa and $T = 273.15$ K:
+
+$$
+Z_d^{-1} = 1 + p \left(57.90 \times 10^{-8} - \frac{9.4581 \times 10^{-4}}{T} + \frac{0.25844}{T^2}\right)
+$$
+
+| Constant | Value | Unit | Source |
+|----------|-------|------|--------|
+| $k_1$ | 77.689 | K/hPa | Rueger (2002) |
+| $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
+| $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
+| $Z_d$ | 1 / 1.000588 | - | Owens (1967) |
+| $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
+| $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
+
+#### Custom constants
+
+Used with `refractive_index_constants=(k1, k2, k3)`. The formula is that of Rueger (2002) with $Z_d = 1$:
+
+```python
+# Example: Bevis et al. (1994) constants (k1, k2, k3)
+custom = (77.60, 70.40, 373900.0)
+zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
+```
+
+### Numerical Integration and Boundary Conditions
+
+ZTD is the sum of numerical integration through model layers and a top-level boundary condition:
+
+$$
+\text{ZTD}(h) = 10^{-6} \int_h^{h_{top}} N \thinspace dh + \text{ZTD}_{top}
+$$
+
+The integration is set by the parameter `vertical_coordinate`:
+
+| Setting | Integration |
+|---------|-------------|
+| `vertical_coordinate="pressure"` (default) | [Integration over pressure](#integration-over-pressure) |
+| `vertical_coordinate="height"` | [Integration over height](#integration-over-height) |
+
+If pressure levels below the surface have missing values, `vertical_coordinate="height"` is required.
+
+#### Integration over pressure
+
+Used with `vertical_coordinate="pressure"` (default). The pressure levels are the nodes. The hydrostatic equation $dh = -dp / (\rho_m g)$ converts the integral to pressure:
+
+$$
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
+$$
+
+The hydrostatic component $f$ is linear in $\ln p$ within a layer:
+
+$$
+\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
+$$
+
+The wet component $y$ is exponential in $\ln p$ within a layer:
+
+$$
+\Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln (y_{i+1} / y_i)} \ln \frac{p_{i+1}}{p_i}, \quad y = \frac{10^{-6} N_w \thinspace p}{\rho_m \thinspace g}
+$$
+
+Gravity at orthometric height $H$ is:
+
+$$
+g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
+$$
+
+#### Integration over height
+
+Used with `vertical_coordinate="height"`. Meteorological parameters are [resampled to a uniform ellipsoidal height grid](#meteorological-parameter-extrapolation), and then integrated over height with Simpson's rule.
+
+#### Delay above the top level
+
+The top-level ZTD uses the Davis-modified Saastamoinen model for hydrostatic delay:
+
+$$
+\text{ZTD}_{top} = \text{ZHD} = \frac{0.0022768 \cdot p}{1 - 0.00266 \cos(2\varphi) - 0.00028 \cdot h \times 10^{-3}}
+$$
+
+where $p$ is pressure (hPa), $\varphi$ is latitude (rad), and $h$ is ellipsoidal height (m).
+
 ### ZTD Vertical Interpolation and Extrapolation
 
 After numerical integration, a three-dimensional ZTD field is available at all station coordinates and height levels. When `interp_to_site=True`, ZTD is interpolated or extrapolated to exact station altitudes.
@@ -351,7 +399,7 @@ $$
 
 **Extrapolation** (station below model bottom, $h_{site} < h_{bottom}$):
 
-1. Extrapolate bottom-level meteorological parameters to site height using WMO guidelines (see above).
+1. Extrapolate bottom-level meteorological parameters to site height using WMO guidelines (see [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation)).
 2. Compute site-level refractivity $N_{site}$.
 3. Add trapezoidal delay increment:
 
