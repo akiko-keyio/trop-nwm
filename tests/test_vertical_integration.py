@@ -1,0 +1,347 @@
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from scipy.integrate import quad
+
+from trop_nwm.ztd_nwm import (
+    _G0,
+    _RD,
+    _RV,
+    ZTDNWMGenerator,
+    calculate_refractivity,
+    geopotential_to_orthometric,
+    normal_gravity,
+    saturation_specific_humidity,
+)
+
+# Levels of ECMWF open data, and a dense set covering the same range
+COARSE = np.array([10, 50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000.0])
+DENSE = np.unique(np.round(np.concatenate([np.geomspace(10, 1000, 200), COARSE]), 3))
+SP = 101000.0  # Pa
+
+
+def moist_column(p, moist_layer=0.0):
+    """T, q and geopotential of an analytic column, optionally with a moist layer at 775 hPa."""
+    fine = np.exp(np.linspace(np.log(1020.0), np.log(5.0), 8000))
+    t = np.maximum(288.0 * (fine / 1020.0) ** 0.19, 215.0)
+    q = 0.005 * (fine / 1020.0) ** 3
+    q = q * (1 + moist_layer * np.exp(-(((np.log(fine / 775.0)) / 0.03) ** 2)))
+    tv = t * (1 + (_RV / _RD - 1) * q)
+    layers = 0.5 * (tv[1:] + tv[:-1]) * _RD * np.log(fine[:-1] / fine[1:])
+    z = np.concatenate([[0.0], np.cumsum(layers)])
+    above = fine <= SP / 100
+    tcwv = -np.trapezoid(q[above], fine[above]) * 100 / _G0
+
+    def pick(v):
+        return np.interp(-np.log(p), -np.log(fine), v)
+
+    return pick(t), np.exp(pick(np.log(q))), pick(z), tcwv
+
+
+class VerticalIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.location = pd.DataFrame(
+            {"site": ["A", "B"], "lat": [50.1, 50.4], "lon": [10.1, 10.3], "alt": [300.0, 1500.0]}
+        )
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def write(self, p, moist_layer=0.0, members=2):
+        """Write pressure-level and surface files, return their paths."""
+        t, q, z, tcwv = moist_column(p, moist_layer)
+        shape = (members, 1, len(p), 3, 3)
+        coords = {
+            "number": np.arange(members),
+            "time": [np.datetime64("2026-01-01")],
+            "latitude": [50.5, 50.25, 50.0],
+            "longitude": [10.0, 10.25, 10.5],
+        }
+        dims = ("number", "time", "level", "latitude", "longitude")
+        levels = {
+            k: (dims, np.broadcast_to(v[:, None, None], shape).copy())
+            for k, v in (("t", t), ("q", q), ("z", z))
+        }
+        surface = {
+            k: (dims[:2] + dims[3:], np.full(shape[:2] + shape[3:], v))
+            for k, v in (("sp", SP), ("tcwv", tcwv))
+        }
+        folder = Path(self.folder.name)
+        xr.Dataset(levels, coords={**coords, "level": p}).to_netcdf(folder / "pl.nc")
+        xr.Dataset(surface, coords=coords).to_netcdf(folder / "sfc.nc")
+        return folder / "pl.nc", folder / "sfc.nc"
+
+    def generator(self, path, **kwargs):
+        return ZTDNWMGenerator(path, self.location, progress_mode="simple", **kwargs)
+
+    def test_pressure_integration_agrees_with_simpson_on_dense_levels(self):
+        path, _ = self.write(DENSE)
+        simpson = self.generator(path, integration_method="simpson").run()
+        pressure = self.generator(path, integration_method="pressure").run()
+        np.testing.assert_allclose(pressure.ztd, simpson.ztd, atol=0.3)
+
+    def test_pressure_integration_is_accurate_on_coarse_levels(self):
+        reference = self.generator(self.write(DENSE)[0]).run().ztd
+        path, _ = self.write(COARSE)
+        simpson = self.generator(path, integration_method="simpson").run().ztd
+        pressure = self.generator(path).run().ztd
+        self.assertLess(np.abs(pressure - reference).max(), 1.0)
+        self.assertGreater(np.abs(simpson - reference).max(), 5.0)
+
+    def test_tcwv_recovers_moist_layer_between_levels(self):
+        reference = self.generator(self.write(DENSE, moist_layer=1.0)[0]).run().ztd
+        path, surface = self.write(COARSE, moist_layer=1.0)
+        without = self.generator(path).run().ztd
+        with_tcwv = self.generator(path, surface_path=surface).run().ztd
+        station_a = with_tcwv.index[::4]
+        self.assertGreater(np.abs(without - reference)[station_a].max(), 4.0)
+        self.assertLess(np.abs(with_tcwv - reference)[station_a].max(), 1.5)
+
+    def test_constraint_keeps_original_levels_and_matches_column(self):
+        path, surface = self.write(COARSE, moist_layer=1.0)
+        zg = self.generator(path, surface_path=surface)
+        zg.read_met_file()
+        q_before = zg.ds.q.isel(number=0, time=0, lat=0, lon=0).sortby("pressure_level").values
+        zg._run_core_pipeline()
+        profile = zg.ds.isel(number=0, time=0, site_index=0)
+        kept = profile.q.sel(pressure_level=COARSE, method="nearest").values
+        np.testing.assert_allclose(kept, q_before, rtol=1e-6)
+
+        p = profile.pressure_level.values
+        fine = np.linspace(p[0], SP / 100, 200_000)
+        q = np.exp(np.interp(np.log(fine), np.log(p), np.log(profile.q.values)))
+        column = np.trapezoid(q, fine) * 100 / _G0
+        self.assertAlmostEqual(column, moist_column(COARSE, 1.0)[3], delta=0.02)
+
+    def test_automatic_options(self):
+        cases = [
+            (DENSE, False, {}, ("pressure", False, None)),
+            (DENSE, True, {}, ("pressure", True, 0.05)),
+            (COARSE, False, {}, ("pressure", False, None)),
+            (COARSE, True, {}, ("pressure", True, 0.05)),
+            (COARSE, True, {"constrain_tcwv": False}, ("pressure", False, None)),
+            (COARSE, True, {"resample_p": None}, ("pressure", False, None)),
+            (COARSE, True, {"integration_method": "simpson"}, ("simpson", True, 0.05)),
+            (COARSE, True, {"vertical_level": "h"}, ("simpson", False, None)),
+        ]
+        for levels, use_surface, options, expected in cases:
+            with self.subTest(n_levels=len(levels), surface=use_surface, **options):
+                path, surface = self.write(levels)
+                zg = self.generator(path, surface_path=surface if use_surface else None, **options)
+                zg.read_met_file()
+                actual = (zg._integration_method, zg._constrain_tcwv, zg._resample_p)
+                self.assertEqual(actual, expected)
+
+    def test_inserted_levels_are_not_in_profile_output(self):
+        path, surface = self.write(COARSE, members=1)
+        df = self.generator(path, surface_path=surface, interp_to_site=False).run()
+        self.assertEqual(len(df), len(self.location) * len(COARSE))
+
+    def test_invalid_options(self):
+        path, _ = self.write(COARSE)
+        for options in (
+            {"integration_method": "other"},
+            {"resample_p": -0.1},
+            {"constrain_tcwv": "yes"},
+            {"constrain_tcwv": True, "resample_p": None},
+            {"vertical_level": "h", "integration_method": "pressure"},
+        ):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                self.generator(path, **options)
+        with self.assertRaises(ValueError):  # sp and tcwv are missing
+            self.generator(path, constrain_tcwv=True).run()
+
+    def test_surface_file_must_cover_the_grid(self):
+        path, surface = self.write(COARSE)
+        shifted = xr.load_dataset(surface).assign_coords(longitude=[20.0, 20.25, 20.5])
+        shifted.to_netcdf(Path(self.folder.name) / "shifted.nc")
+        with self.assertRaises(ValueError):
+            self.generator(path, surface_path=Path(self.folder.name) / "shifted.nc").run()
+
+
+    @unittest.skipUnless(find_spec("cfgrib"), "requires cfgrib")
+    def test_grib_file_with_levels_surface_and_members(self):
+        """One GRIB file with everything gives the same ZTD as the NetCDF files."""
+        from cfgrib.xarray_to_grib import to_grib
+
+        path, surface = self.write(COARSE, moist_layer=0.5)
+        grib = Path(self.folder.name) / "all.grib"
+        names = {"level": "isobaricInhPa"}
+        levels = xr.load_dataset(path).rename(names)
+        fields = xr.load_dataset(surface)
+        packing = {"GRIB_bitsPerValue": 24}
+        for var in ("t", "q", "z"):
+            levels[var].attrs.update(packing, GRIB_typeOfLevel="isobaricInhPa", GRIB_shortName=var)
+        for var in ("sp", "tcwv"):
+            fields[var].attrs.update(packing, GRIB_typeOfLevel="surface", GRIB_shortName=var)
+        to_grib(levels, grib, mode="wb")
+        to_grib(fields, grib, mode="ab")
+        expected = self.generator(path, surface_path=surface).run().ztd
+        actual = self.generator(grib).run().ztd
+        np.testing.assert_allclose(actual, expected, atol=0.02)
+
+    def test_forecast_start_time_and_step_give_valid_time(self):
+        """Names written by cfgrib: time (start), step and valid_time."""
+        path, _ = self.write(COARSE, members=1)
+        ds = xr.load_dataset(path)
+        start = ds.time.values[0]
+        steps = np.array([0, 12], dtype="timedelta64[h]")
+        ds = ds.isel(time=0).expand_dims(step=[0, 12]).assign_coords(time=start)
+        ds = ds.assign_coords(valid_time=("step", start + steps))
+        ds.to_netcdf(Path(self.folder.name) / "steps.nc")
+        df = self.generator(Path(self.folder.name) / "steps.nc").run()
+        np.testing.assert_array_equal(np.unique(df.time.values), start + steps)
+
+    def test_incomplete_profiles_raise_an_error(self):
+        path, _ = self.write(COARSE)
+        ds = xr.load_dataset(path)
+        masked = ds.where(ds.level < 1000)
+        masked.to_netcdf(Path(self.folder.name) / "masked.nc")
+        with self.assertRaises(ValueError):
+            self.generator(Path(self.folder.name) / "masked.nc").run()
+
+    def test_surface_variables_in_wrong_units_raise_an_error(self):
+        path, surface = self.write(COARSE)
+        ds = xr.load_dataset(surface)
+        ds["sp"] = ds["sp"] / 100
+        ds.to_netcdf(Path(self.folder.name) / "hpa.nc")
+        with self.assertRaises(ValueError):
+            self.generator(path, surface_path=Path(self.folder.name) / "hpa.nc").run()
+
+
+class AnalyticAtmosphereTests(unittest.TestCase):
+    """Compare with quadrature of N dh, for atmospheres given by closed formulas."""
+
+    def check(self, q_surface, atol):
+        lat, t, p_0 = 50.0, 260.0, 1013.25
+        tv = t * (1 + (_RV / _RD - 1) * q_surface)
+        scale = _RD * tv  # Φ = R_d T_v ln(p_0 / p), for constant T and q
+
+        z = scale * np.log(p_0 / COARSE)
+        ds = xr.Dataset(
+            {
+                "t": (("number", "time", "site_index", "pressure_level"), np.full((1, 1, 1, 14), t)),
+                "e": (
+                    ("number", "time", "site_index", "pressure_level"),
+                    (q_surface * COARSE / (_RD / _RV + (1 - _RD / _RV) * q_surface))[None, None, None],
+                ),
+                "h": (
+                    ("number", "time", "site_index", "pressure_level"),
+                    geopotential_to_orthometric(lat, z / _G0)[None, None, None],
+                ),
+                "lat": ("site_index", [lat]),
+                "geoid": ("site_index", [0.0]),
+            },
+            coords={"pressure_level": COARSE},
+        )
+        ds["p"] = ds.pressure_level
+        zg = ZTDNWMGenerator("unused.nc", progress_mode="simple")
+        zg.ds = ds
+        zg.compute_refractive_index()
+        zg.compute_top_level_delay()
+        zg.pressure_numerical_integration()
+        result = zg.ds.ztd.values[0, 0, 0]
+
+        def refractivity(h):
+            # Geopotential of height h, integrating normal_gravity from sea level
+            phi = quad(lambda x: normal_gravity(lat, x), 0.0, h)[0]
+            p = p_0 * np.exp(-phi / scale)
+            e = q_surface * p / (_RD / _RV + (1 - _RD / _RV) * q_surface)
+            return sum(calculate_refractivity(p, e, t))
+
+        heights = ds.h.values[0, 0, 0]
+        for i in (4, 9, 13):
+            expected = result[0] + 1e-6 * quad(refractivity, heights[i], heights[0], epsabs=1e-6, limit=200)[0]
+            self.assertAlmostEqual(result[i] * 1000, expected * 1000, delta=atol)
+
+    def test_dry_isothermal_atmosphere(self):
+        self.check(q_surface=0.0, atol=0.01)
+
+    def test_moist_isothermal_atmosphere(self):
+        self.check(q_surface=0.001, atol=0.01)
+
+
+class ColumnWaterVaporTests(unittest.TestCase):
+    """Properties of the humidity adjustment that follow from its definition."""
+
+    def setUp(self):
+        self.p = np.geomspace(100.0, 1000.0, 91)
+        self.node = np.arange(0, 91, 15)
+        self.t = 285.0 * (self.p / 1000.0) ** 0.19
+        self.q = 0.006 * (self.p / 1000.0) ** 3
+
+    def adjust(self, factor, p_s=1000.0, t=None):
+        fine = np.geomspace(100.0, min(p_s, 1000.0), 100_000)
+        q = np.exp(np.interp(np.log(fine), np.log(self.p), np.log(self.q)))
+        column = np.trapezoid(q, fine) * 100 / _G0 + max(p_s - 1000.0, 0) * self.q[-1] * 100 / _G0
+        t = self.t if t is None else t
+        return ZTDNWMGenerator._match_column_water_vapor(
+            self.p, t[None], self.q[None], self.node, np.array([p_s]), np.array([column * factor])
+        )
+
+    def test_no_adjustment_if_column_already_matches(self):
+        q_new, _ = self.adjust(1.0)
+        np.testing.assert_allclose(q_new[0], self.q, rtol=1e-4)
+
+    def test_column_matches_and_levels_are_kept(self):
+        for factor in (0.9, 1.1):
+            for p_s in (870.0, 1000.0, 1020.0):
+                with self.subTest(factor=factor, p_s=p_s):
+                    q_new, residual = self.adjust(factor, p_s)
+                    self.assertLess(abs(residual[0]), 1e-3)
+                    np.testing.assert_allclose(q_new[0, self.node], self.q[self.node], rtol=1e-9)
+
+    def test_adjustment_is_parabolic_within_a_layer_of_constant_vapor(self):
+        self.q = 1.0 / self.p  # q p constant
+        q_new, _ = self.adjust(1.001, t=np.full(91, 330.0))
+        delta = np.log(q_new[0] / self.q)[60:76]
+        s = np.linspace(0, 1, 16)
+        np.testing.assert_allclose(delta / delta.max(), s * (1 - s) / (s * (1 - s)).max(), atol=1e-3)
+
+    def test_layers_below_the_surface_are_not_adjusted(self):
+        q_new, _ = self.adjust(1.1, p_s=600.0)
+        below = self.p > self.p[self.node][self.p[self.node] >= 600.0][0]
+        np.testing.assert_allclose(q_new[0, below], self.q[below], rtol=1e-9)
+
+    def test_humidity_does_not_exceed_saturation(self):
+        q_new, residual = self.adjust(3.0)
+        q_max = np.maximum(saturation_specific_humidity(self.t, self.p), self.q)
+        self.assertTrue(np.all(q_new[0] <= q_max * (1 + 1e-12)))
+        self.assertGreater(residual[0], 1.0)
+
+
+class RefractivityTests(unittest.TestCase):
+    def test_named_formulas(self):
+        p, e, t = np.array([1000.0, 500.0]), np.array([15.0, 1.0]), np.array([290.0, 255.0])
+        default = np.add(*calculate_refractivity(p, e, t))
+        aparicio = np.add(*calculate_refractivity(p, e, t, "aparicio2026"))
+        rueger = np.add(*calculate_refractivity(p, e, t, "rueger2002"))
+        constants = np.add(*calculate_refractivity(p, e, t, (77.689, 71.2952, 375463.0)))
+        np.testing.assert_array_equal(default, aparicio)
+        np.testing.assert_array_equal(rueger, constants)
+        np.testing.assert_allclose(aparicio, rueger, rtol=3e-3)
+
+    def test_dry_air_coefficient_follows_from_laboratory_polarizabilities(self):
+        """Schmidt and Moldover (2003) values for N2, O2, Ar and CO2 give the dry-air term."""
+        # Dielectric virial coefficients (cm3/mol), mole fractions
+        a = np.array([4.38748, 3.95875, 4.14203, 7.34590])
+        x = np.array([0.78081, 0.20937, 0.00933, 0.00043])
+        o2_magnetic = 2 * np.pi * 3.449e-3 * 293.0 / 273.15  # cm3/mol, O2 susceptibility (CRC)
+        molar = 1.5 * np.sum(a * x) + o2_magnetic * x[1]
+        expected = 1e3 * molar / 28.966  # 1e6 (n - 1) per kg/m3
+        n_h, _ = calculate_refractivity(1.0, 0.0, 273.15)
+        density = 100.0 / (_RD * 273.15)
+        np.testing.assert_allclose(n_h / density, expected, rtol=2e-4)
+
+    def test_unknown_formula_name(self):
+        with self.assertRaises(ValueError):
+            calculate_refractivity(1000.0, 10.0, 290.0, "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()
