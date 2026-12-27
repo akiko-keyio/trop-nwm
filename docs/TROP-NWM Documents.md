@@ -2,22 +2,23 @@
 
 ## Overview
 
-TROP-NWM computes Zenith Tropospheric Delay (ZTD) from three-dimensional numerical weather model (NWM) data. Input meteorological data can be obtained from the [ECMWF Climate Data Store](https://cds.climate.copernicus.eu/). The input file must contain:
+TROP-NWM computes Zenith Tropospheric Delay (ZTD) from three-dimensional numerical weather model (NWM) data.
 
-- **Temperature** (`t`, K)
-- **Geopotential** (`z`, m^2/s^2)
-- **Specific humidity** (`q`, kg/kg)
+### Input Data
 
-on pressure levels with latitude, longitude, and time dimensions.
+| Data | Variable | Unit | ERA5 | HRES / ENS | GFS |
+|------|----------|------|------|------------|-----|
+| **Pressure-level data** (required) | Temperature | K | `t` | `t` | `t` |
+| | Specific humidity | kg/kg | `q` | `q` | `q` |
+| | Geopotential / geopotential height | m^2/s^2 / m | `z` | `gh` | `gh` |
+| **Single-level data** (optional) | Surface pressure | Pa | `sp` | `sp` | `sp` |
+| | Total column water vapor | kg/m^2 | `tcwv` | `tcwv` | `pwat` |
+| **Number of pressure levels** | | | 37 | 14 | 33 |
+| **Download** | | | [pressure levels](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels), [single levels](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) | [ECMWF open data](https://www.ecmwf.int/en/forecasts/datasets/open-data) | [NOMADS](https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl) |
 
-Two optional surface variables improve the accuracy by correcting the humidity between pressure levels (see [Humidity Correction Between Pressure Levels](#humidity-correction-between-pressure-levels)):
+The variable names in the table are recognized automatically. Single-level data are used to [correct the humidity between pressure levels](#humidity-correction-between-pressure-levels). The fewer the pressure levels, the larger the effect, so they are recommended for HRES and ENS.
 
-- **Surface pressure** (`sp`, Pa)
-- **Total column water vapor** (`tcwv`, kg/m^2; `pwat` in GFS)
-
-They are single-level fields. Full files of ECMWF open data and GFS already contain them. For ERA5, download them separately from the "ERA5 hourly data on single levels" dataset and pass them with `surface_path`.
-
-NetCDF and GRIB files are supported. Reading GRIB requires `cfgrib`.
+If the single-level data are not in the same file as the pressure-level data (e.g. ERA5), pass them with `surface_path`.
 
 ---
 

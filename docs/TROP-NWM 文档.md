@@ -2,22 +2,23 @@
 
 ## 概述
 
-TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟（ZTD）。输入气象数据可从 [ECMWF Climate Data Store](https://cds.climate.copernicus.eu/) 获取。输入文件须包含：
+TROP-NWM 从三维数值天气模式（NWM）数据计算天顶对流层延迟（ZTD）。
 
-- **温度**（`t`，K）
-- **位势**（`z`，m^2/s^2）
-- **比湿**（`q`，kg/kg）
+### 输入数据
 
-数据需位于气压层上，包含纬度、经度和时间维度。
+| 数据 | 变量 | 单位 | ERA5 | HRES / ENS | GFS |
+|------|------|------|------|------|------|
+| **气压层数据**（必需） | 温度 | K | `t` | `t` | `t` |
+| | 比湿 | kg/kg | `q` | `q` | `q` |
+| | 位势 / 位势高度 | m^2/s^2 / m | `z` | `gh` | `gh` |
+| **单层数据**（可选） | 地面气压 | Pa | `sp` | `sp` | `sp` |
+| | 整层水汽总量 | kg/m^2 | `tcwv` | `tcwv` | `pwat` |
+| **气压层数** | | | 37 | 14 | 33 |
+| **下载** | | | [气压层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels)、[单层](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels) | [ECMWF 公开数据](https://www.ecmwf.int/en/forecasts/datasets/open-data) | [NOMADS](https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl) |
 
-以下两个地面变量可选，用于修正气压层之间的比湿，提高精度（详见[气压层之间的比湿修正](#气压层之间的比湿修正)）：
+表中的变量名可自动识别，不需要改名。单层数据用于[修正气压层之间的比湿](#气压层之间的比湿修正)，气压层越少作用越大，因此使用 HRES 和 ENS 时建议提供。
 
-- **地面气压**（`sp`，Pa）
-- **整层水汽总量**（`tcwv`，kg/m^2；GFS 中为 `pwat`）
-
-它们属于单层数据。ECMWF 公开数据和 GFS 的完整文件中已经包含；ERA5 需从“ERA5 hourly data on single levels”数据集另外下载，用 `surface_path` 传入。
-
-支持 NetCDF 和 GRIB 文件，读取 GRIB 需要安装 `cfgrib`。
+单层数据与气压层数据不在同一文件时（例如 ERA5），用 `surface_path` 传入。
 
 ---
 

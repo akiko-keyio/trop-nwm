@@ -29,6 +29,9 @@ uv sync
 
 # Using pip
 pip install -e .
+
+# Only for GRIB files
+pip install cfgrib
 ```
 
 ## Quick Start
