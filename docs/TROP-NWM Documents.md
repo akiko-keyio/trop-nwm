@@ -10,14 +10,14 @@ TROP-NWM computes Zenith Tropospheric Delay (ZTD) from three-dimensional numeric
 
 on pressure levels with latitude, longitude, and time dimensions.
 
-Two optional surface variables improve the accuracy, above all for data with few pressure levels (see [Column Water Vapor Constraint](#column-water-vapor-constraint)):
+Two optional surface variables improve the accuracy by correcting the humidity between pressure levels (see [Humidity Correction Between Pressure Levels](#humidity-correction-between-pressure-levels)):
 
 - **Surface pressure** (`sp`, Pa)
-- **Total column water vapor** (`tcwv`, kg/m^2; `pwat` in NCEP products)
+- **Total column water vapor** (`tcwv`, kg/m^2; `pwat` in GFS)
 
-These are single-level fields, not pressure-level fields. Full files of ECMWF open data and GFS already contain them. For ERA5 they are part of the "ERA5 hourly data on single levels" dataset and are passed with `surface_path`.
+They are single-level fields. Full files of ECMWF open data and GFS already contain them. For ERA5, download them separately from the "ERA5 hourly data on single levels" dataset and pass them with `surface_path`.
 
-NetCDF and GRIB files are supported. A GRIB file may contain all variables, pressure levels and ensemble members together; other variables are ignored. Reading GRIB requires `cfgrib`.
+NetCDF and GRIB files are supported. Reading GRIB requires `cfgrib`.
 
 ---
 
@@ -62,30 +62,27 @@ ZTDNWMGenerator(
 | `refractive_index_constants` | tuple / str | `"aparicio2026"` | Refractivity formula: `"aparicio2026"`, `"rueger2002"`, or custom constants `(k1, k2, k3)` (see [Atmospheric Refractivity](#atmospheric-refractivity)) |
 | `progress_mode` | str | `"rich"` | Progress display: `"rich"` (spinners/bars) or `"simple"` (logger.info) |
 | `time_batch_size` | int / None | `None` | If set, splits the time dimension into batches of this size to reduce peak memory |
-| `resample_p` | float / str / None | `"auto"` | Maximum spacing in $\ln p$ after inserting levels between the original pressure levels; 0.05 is about 5% in pressure or 400 m in height. `None`: original levels only |
+| `resample_p` | float / str / None | `"auto"` | Maximum spacing in $\ln p$ when inserting levels between the pressure levels. `None`: no levels are inserted |
 | `integration_method` | str | `"auto"` | `"simpson"`: integrate over height. `"pressure"`: integrate over pressure (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
-| `surface_path` | str / Path | `None` | Path to a file with `sp` and `tcwv` on the same grid, times and members. Not needed if `nwm_path` contains both |
-| `constrain_tcwv` | bool / str | `"auto"` | `True`: adjust humidity between the original levels to match `tcwv` |
+| `surface_path` | str / Path | `None` | Path to a file with `sp` and `tcwv`. Not needed if `nwm_path` contains both |
+| `constrain_tcwv` | bool / str | `"auto"` | Whether to correct the humidity between pressure levels with `tcwv` (see [Humidity Correction Between Pressure Levels](#humidity-correction-between-pressure-levels)) |
 
 ### Automatic Options
 
-Options set to `"auto"` are resolved from the vertical levels and variables of the dataset. The options in effect are written to the log.
+`integration_method`, `constrain_tcwv` and `resample_p` default to `"auto"` and are resolved from the data. The options in effect are written to the log:
 
-| Dataset | `integration_method` | `constrain_tcwv` | `resample_p` |
-|---------|----------------------|------------------|--------------|
-| With `sp` and `tcwv` | `"pressure"` | `True` | `0.05` |
-| Without `sp` or `tcwv` | `"pressure"` | `False` | `None` |
-| Any, with `vertical_level="h"` | `"simpson"` | `False` | `None` |
+- With `sp` and `tcwv`: integrate over pressure and correct the humidity between pressure levels.
+- Without either of them: integrate over pressure only.
 
-For ERA5 (37 levels) and GFS, `sp` and `tcwv` change ZTD by about 1 mm. For ECMWF open data (HRES and ENS, 13 or 14 levels) they are needed for the best accuracy; a warning is logged if they are missing.
+ECMWF open data (HRES and ENS) have only 13 or 14 levels, so `sp` and `tcwv` are recommended. The levels of ERA5 (37) and GFS are denser, and the two variables change ZTD by only about 1 mm.
 
-Any option can be set explicitly:
+With `vertical_level="h"`, Simpson's rule is always used and these three parameters have no effect.
 
 ```python
-# Example: ECMWF open data with surface variables in a separate file
+# Example: surface variables in a separate file
 zg = ZTDNWMGenerator(nwm_path="ens_pl.nc", location=loc, surface_path="ens_sfc.nc")
 
-# Example: settings that reproduce the results before the automatic options
+# Example: same results as version 0.1.0
 zg = ZTDNWMGenerator(
     nwm_path="era5_pl.nc",
     location=loc,
@@ -178,6 +175,43 @@ $$
 
 where $\epsilon = R_d / R_v \approx 0.622$ is the ratio of dry air to water vapor gas constants.
 
+### Humidity Correction Between Pressure Levels
+
+Pressure-level data give the specific humidity only at the levels. Adjacent levels can be more than 1 km apart. A moist or dry layer between them is not recorded, and humidity there can only be interpolated. With 14 levels, the resulting ZTD error is about 6 mm in summer.
+
+Total column water vapor `tcwv` is integrated by the NWM over all model levels and therefore includes the water vapor between the pressure levels. If the data contain `sp` and `tcwv`, they are used to correct the humidity between the levels, which reduces the error to about 1 mm. Without them this step is skipped.
+
+**Step 1**: Insert levels between the original pressure levels to obtain a first estimate $q_b$ of the specific humidity.
+
+- The levels are equally spaced in $\ln p$, by no more than `resample_p`. $\ln p$ is approximately linear in height; the default of 0.05 is about 400 m. A smaller spacing changes ZTD by less than 0.1 mm.
+- Temperature $T$ is interpolated linearly in $\ln p$. Specific humidity decreases approximately exponentially with height, so $\ln q$ is interpolated linearly.
+
+**Step 2**: Correct the humidity at the inserted levels so that the column equals `tcwv`:
+
+$$
+q = q_b \exp(\lambda \phi), \quad \frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
+$$
+
+The exponential form keeps $q$ positive. $\phi$ sets how the correction is distributed vertically, and $\lambda$ sets its size. Infinitely many distributions match `tcwv`. Following constrained variational analysis (Zhang and Lin, 1997), the one that varies most smoothly with $x = \ln p$ is used, so that no structure is introduced that the data do not contain. To first order it satisfies:
+
+$$
+\frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad \phi = 0 \text{ at the original levels}
+$$
+
+- Humidity at the original levels is model output and is kept, so $\phi$ is 0 there.
+- $\phi$ is larger in thick and moist layers, which is also where the interpolation error is largest.
+- `tcwv` only includes water vapor above the surface, so layers below the surface are not corrected.
+
+Each profile has a single unknown $\lambda$, solved iteratively from the integral above. The corrected humidity is limited to saturation, with the saturation vapor pressure (Buck, 1981; ECMWF, 2021):
+
+$$
+e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
+$$
+
+**Step 3**: Compute the heights of the inserted levels from the hydrostatic equation, scaled to the original layer thickness so that the heights of the original levels are kept.
+
+`sp` and `tcwv` must come from the same product, time and grid as the pressure-level data.
+
 ### Atmospheric Refractivity
 
 Total refractivity is the sum of hydrostatic and non-hydrostatic (wet) components:
@@ -186,44 +220,45 @@ $$
 N = N_h + N_w
 $$
 
-The hydrostatic component is proportional to the moist air density $\rho_m$. The formula is selected by the `refractive_index_constants` parameter.
+The formula is selected by the `refractive_index_constants` parameter.
 
-**`"aparicio2026"`** (default): refractivity is computed from the densities of dry air $\rho_d$ and water vapor $\rho_w$ in kg/m^3 (Aparicio, 2026):
+**`"aparicio2026"`** (default; Aparicio, 2026): computed from the densities of dry air $\rho_d$ and water vapor $\rho_w$, with coefficients from laboratory measurements.
 
 $$
-N = N_0 \left(1 + \frac{10^{-6}}{6} N_0\right), \quad N_0 = A_d \thinspace \rho_d + A_w \thinspace \rho_w
+\rho_d = \frac{p - e}{R_d T}, \quad \rho_w = \frac{e}{R_v T}, \quad \rho_m = \rho_d + \rho_w
+$$
+
+$$
+N_h = c A_d \rho_m, \quad N_w = c (A_w - A_d) \rho_w, \quad c = 1 + \frac{10^{-6}}{6} (A_d \rho_d + A_w \rho_w)
 $$
 
 $$
 A_d = 222.662 + 0.097 \tau, \quad A_w = 6703.5 + 6393.5 \tau, \quad \tau = \frac{273.15}{T} - 1
 $$
 
-with $N_h \propto A_d (\rho_d + \rho_w)$ and $N_w \propto (A_w - A_d) \rho_w$. The dry air coefficient follows from the laboratory polarizabilities of N2, O2, Ar and CO2 (Schmidt and Moldover, 2003) and the atmospheric composition of 2026. It depends slightly on the composition: with that of 2000, ZTD differs by less than 0.1 mm.
+where $\rho_m$ is the moist air density. Densities are in kg/m^3, $e$ and $p$ in Pa.
 
-**`"rueger2002"` or custom constants** $(k_1, k_2, k_3)$:
+**`"rueger2002"` or custom constants `(k1, k2, k3)`**:
 
 $$
 N_h = k_1 R_d \rho_m, \quad N_w = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}, \quad k_2' = k_2 - k_1 \frac{R_d}{R_v}
 $$
 
-| Constant | `"rueger2002"` | Unit | Source |
-|----------|----------------|------|--------|
+| Constant | Value | Unit | Source |
+|----------|-------|------|--------|
 | $k_1$ | 77.689 | K/hPa | Rueger (2002) |
 | $k_2$ | 71.2952 | K/hPa | Rueger (2002) |
 | $k_3$ | 375463 | K^2/hPa | Rueger (2002) |
 | $R_d$ | 287.0597 | J/(kg K) | ECMWF (2021) |
 | $R_v$ | 461.5250 | J/(kg K) | ECMWF (2021) |
 
+Rueger (2002) is not the default because $k_1$ was measured in real air, which is inconsistent with the ideal gas density used here, and because it is based on older laboratory data. Together these make $N_h$ about 0.16% and ZTD about 3 mm too large.
+
 ```python
 # Example: Bevis et al. (1994) constants (k1, k2, k3)
 custom = (77.60, 70.40, 373900.0)
 zg = ZTDNWMGenerator(nwm_path="data.nc", location=loc, refractive_index_constants=custom)
 ```
-
-With the constants of Rueger (2002), ZTD is about 3 mm larger than with the default formula, because the dry air refractivity per unit density is 0.16% higher. There are two reasons:
-
-- About 0.06%: $k_1$ was measured in real air, while the density here follows from the ideal gas law. At the same temperature and pressure, real air is about 0.06% denser than an ideal gas.
-- About 0.10%: the two formulas are based on different laboratory data.
 
 ### Numerical Integration and Boundary Conditions
 
@@ -235,30 +270,35 @@ $$
 
 The integration grid depends on the `vertical_level` setting:
 
-- `"pressure_level"`: Uses the original model pressure levels as integration nodes directly.
+- `"pressure_level"`: Uses the pressure levels as integration nodes, including those inserted in the step above.
 - `"h"`: Resamples meteorological parameters to a uniform ellipsoidal height grid (with `resample_h` spacing) before integration. This mode requires vertical interpolation and extrapolation of meteorological parameters.
 
-The integration method depends on the `integration_method` setting:
+The method is set by `integration_method`:
 
-- `"simpson"`: Integrates $N$ over height using Simpson's rule. The error grows with level spacing, since $N$ decreases exponentially rather than parabolically with height.
-- `"pressure"`: Integrates over pressure using the hydrostatic equation $dp = -\rho_m g \thinspace dh$:
+**`"simpson"`**: integrates over height with Simpson's rule. The rule assumes that $N$ varies as a parabola between nodes, while $N$ decreases approximately exponentially with height. The error is significant for widely spaced nodes and can exceed 1 cm with 14 levels.
+
+**`"pressure"`** (default on pressure levels): the hydrostatic equation $dh = -dp / (\rho_m g)$ turns the integral over height into an integral over pressure:
 
 $$
-\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g(\varphi, H)} \thinspace dp + \text{ZTD}_{top}
+\text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-For the `"pressure"` method, the two components are integrated separately in each layer:
+The two components vary differently within a layer and are integrated separately:
 
-- Hydrostatic: $N_h / \rho_m$ is nearly constant, so the delay depends on the air mass and gravity only, not on the temperature between levels. The integrand is linear in $\ln p$ within a layer, because gravity is nearly linear in height.
-- Wet: the integrand $y = 10^{-6} N_w \thinspace p / (\rho_m g)$ is assumed to vary exponentially with $\ln p$, which gives the layer delay
+- Hydrostatic: $N_h$ is proportional to $\rho_m$, so their ratio is almost constant and only the slow change of gravity $g$ with height remains. The integrand is taken as linear in $\ln p$, which is accurate even for thick layers.
+- Wet: water vapor decreases approximately exponentially with height, so $y = 10^{-6} N_w \thinspace p / (\rho_m g)$ is assumed to vary exponentially with $\ln p$ within a layer, which gives
 
 $$
 \Delta \text{ZWD} = \frac{y_{i+1} - y_i}{\ln y_{i+1} - \ln y_i} \cdot \ln \frac{p_{i+1}}{p_i}
 $$
 
-Gravity at orthometric height $H$ is $g(\varphi, H) = g(\varphi) \cdot \left(\dfrac{R(\varphi)}{R(\varphi) + H}\right)^2$, consistent with the height conversion above.
+Gravity at orthometric height $H$ follows from $g(\varphi)$ and $R(\varphi)$ of the height conversion:
 
-This method requires complete profiles. For data with masked levels below the surface, use `vertical_level="h"`.
+$$
+g = g(\varphi) \cdot \left(\frac{R(\varphi)}{R(\varphi) + H}\right)^2
+$$
+
+Data with missing values below the surface cannot be used with `"pressure"`; set `vertical_level="h"` instead.
 
 The top-level ZTD uses the Davis-modified Saastamoinen model for hydrostatic delay:
 
@@ -267,47 +307,6 @@ $$
 $$
 
 where $p$ is pressure (hPa), $\varphi$ is latitude (rad), and $h$ is ellipsoidal height (m).
-
-### Column Water Vapor Constraint
-
-Products with few pressure levels do not contain the humidity variation between adjacent levels. The total column water vapor `tcwv` is integrated by the NWM over all model levels and therefore includes it. With `constrain_tcwv=True`, humidity between the original levels is adjusted to match `tcwv`.
-
-**Known quantities**: the humidity $q_i$ at the original levels, and by definition of `tcwv`, with surface pressure $p_s$ (`sp`):
-
-$$
-\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
-$$
-
-**Step 1**: Insert levels between the original levels so that the spacing in $x = \ln p$ does not exceed `resample_p`. The first guess $q_b$ and the temperature $T$ are obtained by interpolating $\ln q$ and $T$ linearly in $x$.
-
-**Step 2**: These conditions do not determine the profile uniquely. Following the principle of constrained variational analysis (Zhang and Lin, 1997), the smallest adjustment that satisfies them is used. With $\delta(x) = \ln(q / q_b)$:
-
-$$
-\min_\delta \int \left(\frac{d\delta}{dx}\right)^2 dx \quad \text{subject to} \quad \delta(x_i) = 0, \quad \frac{1}{g_0} \int_0^{p_s} q_b \thinspace e^{\delta} \thinspace dp = \text{tcwv}
-$$
-
-The Euler-Lagrange equation with Lagrange multiplier $\lambda$, to first order in $\delta$, is:
-
-$$
-\frac{d^2 \delta}{dx^2} = -\lambda \frac{q_b \thinspace p}{g_0} \quad (p \le p_s), \qquad \frac{d^2 \delta}{dx^2} = 0 \quad (p > p_s)
-$$
-
-The solution is $\delta = \lambda \phi(x)$, where $\phi$ follows from integrating $q_b \thinspace p / g_0$ twice within each layer. It has these properties:
-
-- Humidity at the original levels is unchanged.
-- In a layer with constant $q_b \thinspace p$, $\phi \propto s(1 - s)$, where $s$ is the relative position in the layer. The adjustment is larger in thick and moist layers.
-- Layers below the surface are not adjusted.
-- $q$ is always positive.
-
-**Step 3**: Solve $\lambda$ from the column condition with Newton's method. Humidity is limited to saturation over liquid water (Buck, 1981; ECMWF, 2021):
-
-$$
-e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
-$$
-
-**Step 4**: Compute heights of the inserted levels from the hydrostatic equation, scaled to the original layer thickness.
-
-The constraint recovers the column, not the exact vertical distribution, to which ZTD is less sensitive. For dense levels the effect on ZTD is small. `sp` and `tcwv` must come from the same product, time and grid as the pressure-level data. A warning is logged if `tcwv` cannot be matched.
 
 ### Meteorological Parameter Extrapolation
 
@@ -350,13 +349,19 @@ After numerical integration, a three-dimensional ZTD field is available at all s
 
 **Interpolation** (station within model grid, $h_{site} \ge h_{bottom}$):
 
-Log-linear interpolation between bounding height levels $h_i$ and $h_{i+1}$:
+Let $h_i$ and $h_{i+1}$ be the height levels that bound the station, and $w = (h_{site} - h_i) / (h_{i+1} - h_i)$.
+
+- With `"simpson"`, log-linear interpolation is used:
 
 $$
-\ln \text{ZTD}(h_{site}) = \ln \text{ZTD}_i + \frac{h_{site} - h_i}{h_{i+1} - h_i} \cdot \left( \ln \text{ZTD}_{i+1} - \ln \text{ZTD}_i \right)
+\ln \text{ZTD}(h_{site}) = \ln \text{ZTD}_i + w \cdot \left( \ln \text{ZTD}_{i+1} - \ln \text{ZTD}_i \right)
 $$
 
-With `integration_method="pressure"`, cubic Hermite interpolation is used instead, with the slope given by refractivity: $d\text{ZTD}/dh = -10^{-6} N$.
+- With `"pressure"`, cubic Hermite interpolation is used. The rate of change of ZTD with height is $-10^{-6} N$ and is known at both levels. Using it together with ZTD at both levels is more accurate for thick layers:
+
+$$
+\text{ZTD}(h_{site}) = (1 + 2w)(1 - w)^2 \text{ZTD}_i + w^2 (3 - 2w) \text{ZTD}_{i+1} - 10^{-6} (h_{i+1} - h_i) \left[ w (1 - w)^2 N_i - w^2 (1 - w) N_{i+1} \right]
+$$
 
 **Extrapolation** (station below model bottom, $h_{site} < h_{bottom}$):
 
@@ -380,7 +385,6 @@ $$
 - ECMWF (2021). *IFS documentation CY47R3 -- Part IV: Physical processes*. Chapter 12.
 - Mahoney, M. J. (2001). A discussion of various measures of altitude. *NASA Jet Propulsion Laboratory*.
 - Rueger, J. M. (2002). Refractive index formulae for radio waves. *Proceedings of the FIG XXII International Congress*.
-- Schmidt, J. W., & Moldover, M. R. (2003). Dielectric permittivity of eight gases measured with cross capacitors. *International Journal of Thermophysics*, 24, 375-403.
 - Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6).
