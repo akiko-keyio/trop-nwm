@@ -6,11 +6,12 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
 
 - **Multi-product & multi-format**
   - Supports deterministic (ERA5, HRES, …) and ensemble (EDA, EPS) ECMWF products
-  - Reads both GRIB and NetCDF via xarray IO backends
+  - Reads both GRIB and NetCDF via xarray IO backends, including GRIB files that mix pressure levels, surface fields and ensemble members
 
 - **Multiple computation modes**
   - Compute refractivity and ZTD on different vertical coordinates (pressure levels or height levels)
   - Configurable refractivity constants and geoid models
+  - Integration method and humidity treatment selected automatically from the dataset, or set by the user
 
 - **Flexible output**
   - Compute ZTD on the native NWM grid or at any given location via physically meaningful interpolation/extrapolation
@@ -56,6 +57,12 @@ print(df)
 |:-----|:-----|:---------|
 | 2023-01-01 00:00:00 | BJFS | 2312.456 |
 | 2023-01-01 00:00:00 | WUHN | 2398.123 |
+
+Surface pressure (`sp`) and total column water vapor (`tcwv`) improve accuracy, above all for data with few pressure levels (e.g., ECMWF open data). They are used automatically if `nwm_path` contains them. If they are in a separate file:
+
+```python
+zg = ZTDNWMGenerator(nwm_path="ens_pl.nc", location=location, surface_path="ens_sfc.nc")
+```
 
 For ensemble products (e.g., EDA), the output includes an additional `number` column identifying each ensemble member.
 
