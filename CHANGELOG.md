@@ -11,7 +11,7 @@ pip install git+https://github.com/akiko-keyio/trop-nwm@f4133a865a368302a3bb60ea
 ### Changed
 
 - On pressure levels, ZTD is integrated over pressure instead of height, with the wet part exponential between levels.
-- Humidity between pressure levels is corrected with surface pressure (`sp`) and total column water vapor (`tcwv`), if the data contain them (`correct_humidity`, `surface_path`).
+- Humidity between pressure levels is corrected with total column water vapor (`tcwv`), if the data contain `sp` and `tcwv` (`tcwv_humidity_correction`, `surface_path`).
 - The default refractivity formula is Aparicio (2026) instead of Rueger (2002). ZTD is about 3 mm smaller.
 - `refractive_index_constants="rueger2002"` selects Rueger (2002), with `k1` corrected for the compressibility of dry air. ZTD is about 1.3 mm smaller than with the uncorrected constants `(77.689, 71.2952, 375463.0)`.
 - GRIB files that mix pressure levels, surface fields and ensemble members can be read directly.
@@ -24,7 +24,7 @@ pip install git+https://github.com/akiko-keyio/trop-nwm@f4133a865a368302a3bb60ea
 |-------|-------|
 | `vertical_level="pressure_level"` | `vertical_coordinate="pressure"` (default) |
 | `vertical_level="h"` | `vertical_coordinate="height"` |
-| `n_jobs`, `batch_size` | removed; the computation is vectorized |
+| `batch_size` | removed; set automatically |
 
 All parameters except `nwm_path` and `location` must be passed by name. Removed names raise a `TypeError`.
 

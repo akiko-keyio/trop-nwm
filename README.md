@@ -19,6 +19,7 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
 
 - **Optimized for performance**
   - Fully vectorized NumPy computation
+  - Parallel processing in threads
   - Optional time batches to reduce peak memory
 
 ## Installation

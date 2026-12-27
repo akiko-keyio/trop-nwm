@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -91,6 +92,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         path, _ = self.write(COARSE)
         zg = self.generator(path)
         self.assertLess(np.abs(zg.run().ztd - reference).max(), 1.0)
+        zg._integrate_profiles()
 
         # Simpson's rule on the same levels has a much larger error
         profile = zg.ds.isel(number=0, time=0, site_index=0)
@@ -112,7 +114,8 @@ class VerticalIntegrationTests(unittest.TestCase):
         zg = self.generator(path, surface_path=surface)
         zg.read_met_file()
         q_before = zg.ds.q.isel(number=0, time=0, lat=0, lon=0).sortby("pressure_level").values
-        zg._run_core_pipeline()
+        zg._prepare_profiles()
+        zg._integrate_profiles()
         profile = zg.ds.isel(number=0, time=0, site_index=0)
         kept = profile.q.sel(pressure_level=COARSE, method="nearest").values
         np.testing.assert_allclose(kept, q_before, rtol=1e-6)
@@ -131,10 +134,22 @@ class VerticalIntegrationTests(unittest.TestCase):
                 without = self.generator(path, **options).run().ztd
                 corrected = self.generator(path, surface_path=surface, **options).run().ztd
                 off = self.generator(
-                    path, surface_path=surface, correct_humidity=False, **options
+                    path, surface_path=surface, tcwv_humidity_correction=False, **options
                 ).run().ztd
                 np.testing.assert_array_equal(off, without)
                 self.assertGreater((corrected - without).max(), 3.0)
+
+    def test_threads_and_blocks_do_not_change_the_result(self):
+        path, surface = self.write(COARSE, moist_layer=1.0)
+        location = pd.concat([self.location.assign(alt=100.0 * i) for i in range(6)])
+        location = location.assign(site=[f"S{i}" for i in range(12)]).reset_index(drop=True)
+        for options in ({}, {"vertical_coordinate": "height"}, {"interp_to_site": False}):
+            with self.subTest(**options):
+                arguments = dict(surface_path=surface, progress_mode="simple", **options)
+                expected = ZTDNWMGenerator(path, location, n_jobs=1, **arguments).run()
+                with patch("trop_nwm.ztd_nwm._BLOCK_SIZE", 6):
+                    actual = ZTDNWMGenerator(path, location, n_jobs=4, **arguments).run()
+                pd.testing.assert_frame_equal(actual, expected)
 
     def test_grid_output_without_location(self):
         path, _ = self.write(COARSE, members=1)
@@ -189,8 +204,9 @@ class VerticalIntegrationTests(unittest.TestCase):
         path, _ = self.write(COARSE)
         for options in (
             {"vertical_coordinate": "h"},
-            {"correct_humidity": "yes"},
+            {"tcwv_humidity_correction": "yes"},
             {"resample_h": (None, None, 0)},
+            {"n_jobs": 0},
         ):
             with self.subTest(**options), self.assertRaises(ValueError):
                 self.generator(path, **options)

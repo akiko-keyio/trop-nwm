@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import copy
 import gc
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, Tuple
 
@@ -55,6 +58,9 @@ _GRIB_LEVEL_TYPES = (
 # Humidity correction between pressure levels
 _LEVEL_SPACING = 0.05  # maximum spacing in ln(p) of the inserted levels, about 400 m
 _COARSE_STEP = 75.0  # hPa, larger steps below the 100 hPa level only cause a hint to provide tcwv
+
+# Profiles (members x times x sites) computed together in one thread
+_BLOCK_SIZE = 5_000
 
 # Vertical coordinates and the corresponding dimension of the dataset
 _VERTICAL_DIMENSIONS = {"pressure": "pressure_level", "height": "h"}
@@ -327,11 +333,12 @@ class ZTDNWMGenerator:
         surface_path: str | Path | None = None,
         vertical_coordinate: Literal["pressure", "height"] = "pressure",
         resample_h: tuple = (None, None, 50),
-        correct_humidity: bool = True,
+        tcwv_humidity_correction: bool = True,
         horizontal_interpolation_method: str = "linear",
         refractive_index_constants: tuple[float, float, float] | str = _APARICIO2026,
         egm_type: str = "egm96-5",
         interp_to_site: bool = True,
+        n_jobs: int = -1,
         time_batch_size: int | None = None,
         progress_mode: str = "rich",
     ):
@@ -355,7 +362,7 @@ class ZTDNWMGenerator:
         resample_h : tuple, default (None, None, 50)
             Heights (h_min, h_max, interval) in meters for vertical_coordinate="height".
             None values are auto-determined from data.
-        correct_humidity : bool, default True
+        tcwv_humidity_correction : bool, default True
             Correct the humidity between the pressure levels with sp and tcwv. No correction
             is made if the data do not contain both variables.
         horizontal_interpolation_method : str, default "linear"
@@ -371,6 +378,8 @@ class ZTDNWMGenerator:
         interp_to_site : bool, default True
             If True, interpolate ZTD to exact station altitudes.
             If False, return ZTD on the vertical grid.
+        n_jobs : int, default -1
+            Number of threads. -1 uses all CPUs.
         time_batch_size : int or None, default None
             If None, all time steps are processed at once.
             If set to a positive integer (e.g. 24), the time dimension is split into
@@ -383,10 +392,12 @@ class ZTDNWMGenerator:
         """
         if vertical_coordinate not in _VERTICAL_DIMENSIONS:
             raise ValueError("vertical_coordinate must be 'pressure' or 'height'")
-        if not isinstance(correct_humidity, bool):
-            raise ValueError("correct_humidity must be True or False")
+        if not isinstance(tcwv_humidity_correction, bool):
+            raise ValueError("tcwv_humidity_correction must be True or False")
         if len(resample_h) != 3 or not resample_h[2] or resample_h[2] <= 0:
             raise ValueError("resample_h must be (h_min, h_max, interval) with interval > 0")
+        if n_jobs != -1 and n_jobs < 1:
+            raise ValueError("n_jobs must be -1 or a positive integer")
 
         set_progress_mode(progress_mode)
 
@@ -396,17 +407,18 @@ class ZTDNWMGenerator:
         self.vertical_coordinate = vertical_coordinate
         self.vertical_dimension = _VERTICAL_DIMENSIONS[vertical_coordinate]
         self.resample_h = resample_h
-        self.correct_humidity = correct_humidity
+        self.tcwv_humidity_correction = tcwv_humidity_correction
         self.horizontal_interpolation_method = horizontal_interpolation_method
         self.refractive_index_constants = refractive_index_constants
         self.egm_type = egm_type
         self.interp_to_site = interp_to_site and location is not None
+        self.n_jobs = os.cpu_count() or 1 if n_jobs == -1 else n_jobs
         self.time_batch_size = time_batch_size
 
         self.ds: xr.Dataset | None = None
         self.top_level: xr.Dataset | None = None
 
-    @track_step("1/10: Load and Format dataset")
+    @track_step("1/6: Load and Format dataset")
     def read_met_file(self) -> None:
         """Load NWM file, verify variables, and adjust dimensions."""
         try:
@@ -541,7 +553,7 @@ class ZTDNWMGenerator:
 
     def _check_surface_variables(self) -> None:
         """Check the variables needed for the humidity correction."""
-        if not self.correct_humidity:
+        if not self.tcwv_humidity_correction:
             return
 
         if "sp" in self.ds and "tcwv" in self.ds:
@@ -561,15 +573,17 @@ class ZTDNWMGenerator:
                 "to account for the humidity between levels"
             )
 
-    @track_step("2/10: Interpolate horizontally")
+    @track_step("2/6: Interpolate horizontally")
     def horizontal_interpolate(self) -> None:
         """Interpolate NWM fields to station coordinates."""
         method = self.horizontal_interpolation_method
 
         # No target sites: stack original grid
         if self.location is None:
-            self.ds = self.ds.stack(site_index=("lat", "lon"))
-            self.ds["site"] = self.ds.site_index
+            ds = self.ds.stack(site_index=("lat", "lon"))
+            site = ds.site_index.values  # (lat, lon)
+            self.ds = ds.reset_index("site_index")
+            self.ds["site"] = ("site_index", site)
             return
 
         ds, loc = self.ds.sortby("lon"), self.location
@@ -639,7 +653,7 @@ class ZTDNWMGenerator:
 
         self.ds = ds2
 
-    @track_step("3/10: Convert Geopotential -> Orthometric")
+    @track_step("3/6: Convert Geopotential -> Orthometric")
     def geopotential_to_orthometric(self) -> None:
         """Convert geopotential (m^2/s^2) to orthometric height (m)."""
         geop_height = self.ds.z / _G0  # m^2/s^2 / (m/s^2) = m
@@ -651,7 +665,7 @@ class ZTDNWMGenerator:
             latitude=lat_vals, geopotential_height=geop_height
         )  # h in meters
 
-    @track_step("4/10: Convert Orthometric -> Ellipsoidal")
+    @track_step("4/6: Convert Orthometric -> Ellipsoidal")
     def orthometric_to_ellipsoidal(self) -> None:
         """Add geoid undulation to convert orthometric to ellipsoidal height (m)."""
         geoid = GeoidHeight(egm_type=self.egm_type)
@@ -667,12 +681,11 @@ class ZTDNWMGenerator:
         self.ds["h"] = self.ds["h"] + anom_da  # still in meters
         self.ds["geoid"] = anom_da  # undulation, h - geoid is orthometric height
 
-    @track_step("5/10: Compute water-vapor pressure")
+    @track_step("5/6: Compute water-vapor pressure")
     def compute_e(self) -> None:
         """Compute water vapor pressure (e) from specific humidity (q) and pressure (p)."""
         self.ds["e"] = specific_humidity_to_vapor_pressure(self.ds.q, self.ds.p)
 
-    @track_step("6/10: Correct humidity between levels")
     def correct_humidity_between_levels(self) -> None:
         """Insert levels between the pressure levels and match total column water vapor.
 
@@ -703,12 +716,7 @@ class ZTDNWMGenerator:
         sp, tcwv = (ds[v].transpose(*dims[:-1]).values for v in ("sp", "tcwv"))
         q, residual = self._match_column_water_vapor(p, t, q, node, sp / 100.0, tcwv)
         # Tolerance in kg/m², only used for the warning
-        unmatched = np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv)
-        if unmatched > 0.01:
-            logger.warning(
-                f"tcwv cannot be matched for {unmatched:.0%} of the profiles, "
-                "check that sp and tcwv belong to the same product, time and grid"
-            )
+        self._unmatched.append(np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv))
 
         # Hydrostatic thickness, integrated downward from the top level
         tv = t * (1 + (_RV / _RD - 1) * q)
@@ -798,7 +806,16 @@ class ZTDNWMGenerator:
             q_new, residual = adjusted(lam)
         return q_new, residual
 
-    @track_step("6/10: Resample to ellipsoidal heights")
+    def _height_grid(self) -> np.ndarray:
+        """Heights given by resample_h, common to all sites."""
+        ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
+        h_min, h_max, interval = self.resample_h
+        if h_min is None:
+            h_min = float(ds.alt.min() if "alt" in ds else ds.h.min())
+        if h_max is None:
+            h_max = float(ds.h.sel(pressure_level=ds.pressure_level.min()).min())
+        return np.arange(h_min, h_max, interval)
+
     def resample_to_ellipsoidal(self) -> None:
         """Resample T, p and e to equally spaced ellipsoidal heights.
 
@@ -811,13 +828,7 @@ class ZTDNWMGenerator:
         h_src, t_src, e_src = (ds[v].transpose(*dims).values for v in ("h", "t", "e"))
         p_src = ds.pressure_level.values.astype(float)
 
-        h_min, h_max, interval = self.resample_h
-        if h_min is None:
-            h_min = float(ds.alt.min()) if "alt" in ds else float(np.nanmin(h_src))
-        if h_max is None:
-            h_max = float(np.nanmin(h_src[..., -1]))
-        h_new = np.arange(h_min, h_max, interval)
-
+        h_new = self._h_grid
         t_new, p_new, e_new = (np.full(h_src.shape[:-1] + h_new.shape, np.nan) for _ in range(3))
         for i in np.ndindex(h_src.shape[:-1]):
             valid = np.isfinite(h_src[i]) & np.isfinite(t_src[i]) & np.isfinite(e_src[i])
@@ -842,7 +853,6 @@ class ZTDNWMGenerator:
             .sortby("h", ascending=False)
         )
 
-    @track_step("7/10: Compute refractive index")
     def compute_refractive_index(self) -> None:
         """Compute refractive indices N = N_h + N_w.
 
@@ -865,7 +875,6 @@ class ZTDNWMGenerator:
         self.ds["n_h"] = n_h
         self.ds["n_w"] = n_w
 
-    @track_step("8/10: Compute top-level delays")
     def compute_top_level_delay(self) -> None:
         """Compute ZHD at top model level using Saastamoinen model (boundary condition).
 
@@ -903,7 +912,6 @@ class ZTDNWMGenerator:
         top["ztd"] = top.zhd
         self.top_level = top
 
-    @track_step("9/10: Integrate over height")
     def height_numerical_integration(self) -> None:
         """Integrate refractivity from top to each height using Simpson's rule.
 
@@ -924,7 +932,6 @@ class ZTDNWMGenerator:
 
         self.ds = ds
 
-    @track_step("9/10: Integrate over pressure")
     def pressure_numerical_integration(self) -> None:
         """Integrate refractivity over pressure, using dh = -dp / (ρ g).
 
@@ -962,7 +969,6 @@ class ZTDNWMGenerator:
 
         self.ds = ds
 
-    @track_step("10/10: Interpolate to site height")
     def vertical_interpolate_to_site(self) -> xr.Dataset:
         """Interpolate ZTD to the station altitudes, or extrapolate below the lowest level.
 
@@ -1010,32 +1016,31 @@ class ZTDNWMGenerator:
         ds_site["site"] = ds.site
         return ds_site
 
-    def _has_complete_profiles(self) -> bool:
-        return not any(self.ds[v].isnull().any().item() for v in ("t", "q", "h"))
-
-    def _require_complete_profiles(self) -> None:
-        """Raise an error if profiles contain NaN, e.g. masked levels below the surface."""
-        if not self._has_complete_profiles():
-            raise ValueError(
-                "NaN values found in the interpolated profiles. Check that all stations are "
-                "inside the grid. For data with masked levels use vertical_coordinate='height'"
-            )
-
-    def _run_core_pipeline(self) -> None:
-        """Run core steps 2-9 on the currently loaded ``self.ds``."""
-        self.top_level = None
-
+    def _prepare_profiles(self) -> None:
+        """Steps 2-5: profiles of h, t, q and e at all sites."""
         self.horizontal_interpolate()
         self.geopotential_to_orthometric()
         self.orthometric_to_ellipsoidal()
         self.compute_e()
-        if self.vertical_coordinate == "pressure":
-            self._require_complete_profiles()
-        if self.correct_humidity and "sp" in self.ds and "tcwv" in self.ds:
-            if self._has_complete_profiles():
-                self.correct_humidity_between_levels()
-            else:
-                logger.warning("Humidity is not corrected: the profiles have missing values")
+
+        complete = not any(self.ds[v].isnull().any().item() for v in ("t", "q", "h"))
+        if self.vertical_coordinate == "height":
+            self._h_grid = self._height_grid()
+        elif not complete:
+            raise ValueError(
+                "NaN values found in the interpolated profiles. Check that all stations are "
+                "inside the grid. For data with masked levels use vertical_coordinate='height'"
+            )
+        self._use_tcwv = self.tcwv_humidity_correction and "sp" in self.ds and "tcwv" in self.ds
+        if self._use_tcwv and not complete:
+            self._use_tcwv = False
+            logger.warning("Humidity is not corrected: the profiles have missing values")
+        self._unmatched = []
+
+    def _integrate_profiles(self) -> None:
+        """Compute ZTD at all levels of the profiles in ``self.ds``."""
+        if self._use_tcwv:
+            self.correct_humidity_between_levels()
         if self.vertical_coordinate == "height":
             self.resample_to_ellipsoidal()
         self.compute_refractive_index()
@@ -1045,28 +1050,41 @@ class ZTDNWMGenerator:
         else:
             self.height_numerical_integration()
 
-    def _run_pipeline_long_dataset(self) -> xr.Dataset:
-        """Run pipeline and return Dataset for long-format conversion."""
+    def _compute_block(self, sites: slice) -> xr.Dataset:
+        """Compute the output for a block of sites, without changing self."""
+        block = copy.copy(self)
+        block.ds = self.ds.isel(site_index=sites)
+        block._integrate_profiles()
         if self.interp_to_site:
-            return self._run_pipeline_site_dataset()
-
-        levels = self.ds.get("pressure_level")
-        self._run_core_pipeline()
+            return block.vertical_interpolate_to_site()
+        ds = block.ds[["ztd", "site", "h"]]
         if self.vertical_coordinate == "pressure":
             # Inserted levels are not part of the output
-            self.ds = self.ds.sel(pressure_level=levels[levels > 0].values, method="nearest")
-        ds = self.ds[["ztd", "site", "h"]]
-        if self.location is None:
-            ds = ds.drop_vars(["site_index", "lat", "lon"])  # site contains (lat, lon)
+            levels = self.ds.pressure_level
+            ds = ds.sel(pressure_level=levels[levels > 0].values, method="nearest")
         return ds
 
-    def _run_pipeline_site_dataset(self) -> xr.Dataset:
-        """Run pipeline and return site-level Dataset."""
-        if not self.interp_to_site:
-            raise ValueError("site-level output requires interp_to_site=True")
+    @track_step("6/6: Compute ZTD")
+    def _compute_blocks(self) -> xr.Dataset:
+        """Compute blocks of sites in parallel threads."""
+        n_sites = self.ds.sizes["site_index"]
+        per_site = self.ds.sizes["number"] * self.ds.sizes["time"]
+        size = max(1, _BLOCK_SIZE // per_site)
+        blocks = [slice(i, i + size) for i in range(0, n_sites, size)]
+        with ThreadPoolExecutor(self.n_jobs) as executor:
+            results = list(executor.map(self._compute_block, blocks))
 
-        self._run_core_pipeline()
-        return self.vertical_interpolate_to_site()[["ztd", "site"]]
+        if self._unmatched and np.mean(self._unmatched) > 0.01:
+            logger.warning(
+                f"tcwv cannot be matched for {np.mean(self._unmatched):.0%} of the profiles, "
+                "check that sp and tcwv belong to the same product, time and grid"
+            )
+        return results[0] if len(results) == 1 else xr.concat(results, dim="site_index")
+
+    def _run_pipeline_dataset(self) -> xr.Dataset:
+        """Run steps 2-6 on the currently loaded ``self.ds``."""
+        self._prepare_profiles()
+        return self._compute_blocks()
 
     def _dataset_to_long_dataframe(self, ds_result: xr.Dataset) -> pd.DataFrame:
         """Convert pipeline Dataset result to long-format DataFrame."""
@@ -1093,7 +1111,7 @@ class ZTDNWMGenerator:
                 "output='matrix' requires interp_to_site=True to produce site x time matrix"
             )
 
-        ds_site = self._run_pipeline_site_dataset()
+        ds_site = self._run_pipeline_dataset()
 
         if ds_site.sizes["number"] != 1:
             raise ValueError(
@@ -1138,7 +1156,7 @@ class ZTDNWMGenerator:
 
         if self.time_batch_size is None or len(all_times) <= self.time_batch_size:
             if output == "long":
-                ds_long = self._run_pipeline_long_dataset()
+                ds_long = self._run_pipeline_dataset()
             else:
                 ztd, site_index, time_index = self._run_pipeline_matrix()
         else:
@@ -1158,7 +1176,7 @@ class ZTDNWMGenerator:
                 )
                 self.ds = ds_full.sel(time=batch_times).copy()
                 if output == "long":
-                    results_long.append(self._run_pipeline_long_dataset())
+                    results_long.append(self._run_pipeline_dataset())
                 else:
                     ztd_batch, site_batch, time_batch = self._run_pipeline_matrix()
                     if site_index is None:
