@@ -11,7 +11,7 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
 - **Multiple computation modes**
   - Integrate over pressure or over ellipsoidal height
   - Configurable refractivity constants and geoid models
-  - Correct the humidity between pressure levels with total column water vapor, if available
+  - Correct the humidity with total column water vapor, if available
 
 - **Flexible output**
   - Compute ZTD on the native NWM grid or at any given location via physically meaningful interpolation/extrapolation

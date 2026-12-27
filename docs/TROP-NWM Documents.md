@@ -34,7 +34,6 @@ ZTDNWMGenerator(
     horizontal_interpolation_method="linear",
     egm_type="egm96-5",
     tcwv_humidity_correction=True,
-    resample_p=0.05,
     refractive_index_constants="aparicio2026",
     integration_level="pressure",
     resample_h=(None, None, 50),
@@ -54,8 +53,7 @@ ZTDNWMGenerator(
 | `output_mode` | str | `"point"` | Output: `"point"` gives ZTD at the given height, `"vertical_profile"` gives the vertical ZTD profile (see [run()](#run)) |
 | `horizontal_interpolation_method` | str | `"linear"` | Method passed to `scipy.interpolate.RegularGridInterpolator` |
 | `egm_type` | str | `"egm96-5"` | Geoid model: `"egm96-5"` or `"egm2008-1"` |
-| `tcwv_humidity_correction` | bool | `True` | Correct the humidity between pressure levels with `tcwv` (see [Humidity Correction](#humidity-correction)). Not applied without single-level data |
-| `resample_p` | float | `0.05` | Maximum spacing in $\ln p$ of the levels inserted between the pressure levels to correct the humidity. 0.05 is about 400 m (see [Humidity Correction](#humidity-correction)) |
+| `tcwv_humidity_correction` | bool | `True` | Correct the humidity with `tcwv` (see [Humidity Correction](#humidity-correction)). Not applied without single-level data |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | Refractivity formula: `"aparicio2026"`, `"rueger2002"`, or custom constants `(k1, k2, k3)` (see [Atmospheric Refractivity](#atmospheric-refractivity)) |
 | `integration_level` | str | `"pressure"` | Vertical levels of the numerical integration: `"pressure"` for pressure levels, `"height"` for equally spaced heights (see [Numerical Integration](#numerical-integration-and-boundary-conditions)) |
 | `resample_h` | tuple | `(None, None, 50)` | Height grid used with `integration_level="height"`: lowest height, highest height and interval (m). If the lowest or highest height is `None`, it is determined from the data (see [Meteorological Parameter Extrapolation](#meteorological-parameter-extrapolation)) |
@@ -103,7 +101,7 @@ The computation steps and the corresponding parameters, with their default setti
 | 1 | Horizontal interpolation of pressure-level data to the station coordinates | `horizontal_interpolation_method="linear"` |
 | 2 | [Height system conversion](#height-system-conversion): geopotential to ellipsoidal height | `egm_type="egm96-5"` |
 | 3 | [Water vapor pressure](#water-vapor-pressure) | - |
-| 4 | [Humidity correction](#humidity-correction) between the pressure levels with total column water vapor | `tcwv_humidity_correction=True` |
+| 4 | [Humidity correction](#humidity-correction) with total column water vapor | `tcwv_humidity_correction=True` |
 | 5 | [Meteorological parameter extrapolation](#meteorological-parameter-extrapolation): resampling to a uniform height grid | `resample_h=(None, None, 50)`, only for `integration_level="height"` |
 | 6 | [Atmospheric refractivity](#atmospheric-refractivity) | `refractive_index_constants="aparicio2026"` |
 | 7 | [Numerical integration and boundary conditions](#numerical-integration-and-boundary-conditions): ZTD at all levels from refractivity | `integration_level="pressure"` |
@@ -174,52 +172,22 @@ where $\epsilon = R_d / R_v \approx 0.622$ is the ratio of dry air to water vapo
 
 ZTD is most accurate when computed from model-level data. These data are large, and most public products provide only pressure-level data interpolated from the model levels: 37 levels for ERA5, 33 for GFS, and only 14 for HRES and ENS. With few levels, pressure-level data do not resolve the vertical variation of humidity, and the error of the wet delay increases.
 
-`tcwv` is integrated by the model over all model levels and does not depend on the number of pressure levels. The wet delay is approximately proportional to total water vapor (Bevis et al., 1994). The humidity between the pressure levels is therefore corrected with `tcwv` as the constraint.
+`tcwv` is integrated by the model over all model levels and does not depend on the number of pressure levels. The wet delay is approximately proportional to total water vapor (Bevis et al., 1994). The humidity at the pressure levels is therefore corrected with `tcwv`.
 
-This step is applied with `tcwv_humidity_correction=True` (default) if `sp` and `tcwv` are provided.
-
-**Step 1**: Insert levels between the pressure levels to represent the humidity between them. The spacing in $\ln p$ is at most `resample_p` (default 0.05, about 400 m). $T$ and $\ln q$ are interpolated linearly in $\ln p$, which gives the first estimate $q_b$.
-
-**Step 2**: Adjust the humidity at the inserted levels so that total water vapor equals `tcwv`. The humidity at the original levels is given by the model and is kept. The adjusted humidity is:
+With `tcwv_humidity_correction=True` (default), and if `sp` and `tcwv` are provided, the specific humidity $q$ at all pressure levels is multiplied by the same factor, so that total water vapor equals `tcwv` (Turner et al., 2003):
 
 $$
-q = q_b \exp(\lambda \phi)
+q' = q \cdot \frac{\text{tcwv}}{\text{PWV}}, \quad \text{PWV} = \frac{1}{g_0} \int_0^{p_s} q \thinspace dp
 $$
 
-The exponential form keeps humidity positive. $\phi$ determines how the adjustment is distributed over height, and the coefficient $\lambda$ determines its size.
-
-$\lambda$ is solved from the definition of total water vapor, where $p_s$ is the surface pressure `sp`:
-
-$$
-\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
-$$
-
-Total water vapor alone does not determine $\phi$ uniquely. Constrained variational analysis (Zhang and Lin, 1997) is used: among all adjustments that give the required total, the one that varies most smoothly with height is taken, so that no vertical structure absent from the data is introduced. This gives the equation of $\phi$ (to first order), with the boundary condition that $\phi$ is 0 at the original levels:
-
-$$
-\frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad x = \ln p
-$$
-
-The adjusted humidity is limited to saturation, computed from the saturation vapor pressure $e_{sat}$ in hPa (Buck, 1981):
-
-$$
-e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
-$$
-
-Layers below the surface do not contribute to total water vapor and are not adjusted.
-
-**Step 3**: Compute the heights of the inserted levels. These levels have no geopotential data, so their heights are computed from the hydrostatic equation. The heights of the original levels are kept.
-
-The figure shows an example with 14 pressure levels (ERA5, Józefosław, Poland, 2026-07-03 00 UTC). Before the correction, total water vapor is 1.6 kg/m^2 and ZTD 10.2 mm too small. After the correction, the ZTD error is 0.2 mm.
-
-![Humidity correction](images/humidity_correction.png)
+where $q'$ is the corrected humidity, PWV is total water vapor integrated from the humidity at the pressure levels, and $p_s$ is the surface pressure `sp`.
 
 The table gives the RMS error of ZTD at about 3000 stations in Europe for 7 epochs in July 2026, relative to ZTD computed from ERA5 model-level data. The reference is integrated layer by layer from temperature, humidity and geopotential on the 137 model levels, with the pressure of each level computed from surface pressure and the hydrostatic equation. The 14 levels are selected from the 37 pressure levels of ERA5 and are the same as those of HRES and ENS.
 
 | Pressure levels | Before correction | After correction |
 |------|------|------|
 | 14 | 5.6 mm | 1.1 mm |
-| 37 | 1.3 mm | 1.0 mm |
+| 37 | 1.2 mm | 0.8 mm |
 
 ### Meteorological Parameter Extrapolation
 
@@ -389,10 +357,10 @@ $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-The integral is computed layer by layer with the pressure levels as nodes. Because $N_h$ is proportional to $\rho_m$, the hydrostatic integrand $f$ varies little with height and is integrated accurately even for widely spaced levels. With $f$ linear in $\ln p$ within a layer, the hydrostatic delay between levels $i$ and $i+1$ is:
+The integral is computed layer by layer with the pressure levels as nodes. Because $N_h$ is proportional to $\rho_m$, the hydrostatic integrand $f$ varies only slowly with gravity $g$. The trapezoidal rule is used between levels $i$ and $i+1$:
 
 $$
-\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
+\Delta \text{ZHD}_i = \frac{f_i + f_{i+1}}{2} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
 $$
 
 Water vapor decreases approximately exponentially with height. With the wet component $y$ exponential in $\ln p$ within a layer, the wet delay is:
@@ -429,10 +397,10 @@ Numerical integration gives ZTD at all height levels for the given latitude and 
 
 Let $h_i$ and $h_{i+1}$ be the height levels that bound the station, and $w = (h_{site} - h_i) / (h_{i+1} - h_i)$.
 
-Cubic Hermite interpolation is used, with the derivative $-10^{-6} N$ at both ends:
+ZTD varies approximately exponentially with height, so log-linear interpolation is used:
 
 $$
-\text{ZTD}(h_{site}) = (1 + 2w)(1 - w)^2 \text{ZTD}_i + w^2 (3 - 2w) \text{ZTD}_{i+1} - 10^{-6} (h_{i+1} - h_i) \left[ w (1 - w)^2 N_i - w^2 (1 - w) N_{i+1} \right]
+\text{ZTD}(h_{site}) = \exp\left[ (1 - w) \ln \text{ZTD}_i + w \ln \text{ZTD}_{i+1} \right]
 $$
 
 **Extrapolation** (station below model bottom, $h_{site} < h_{bottom}$):
@@ -455,7 +423,6 @@ $$
 
 - Aparicio, J. M. (2026). An update to the expression of atmospheric refractivity for GNSS signals. *Atmospheric Measurement Techniques*, 19, 5135-5155. https://doi.org/10.5194/amt-19-5135-2026
 - Bevis, M., et al. (1994). GPS meteorology: Mapping zenith wet delays onto precipitable water. *Journal of Applied Meteorology*, 33(3), 379-386.
-- Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6), 1593-1607. https://doi.org/10.1029/RS020i006p01593
 - ECMWF (2021). *IFS documentation CY47R3 -- Part IV: Physical processes*. Chapter 12.
 - Healy, S. (2009). *Refractivity coefficients used in the assimilation of GPS radio occultation measurements*. GRAS SAF Report 09. https://rom-saf.eumetsat.int/general-documents/gsr/gsr_09.pdf
@@ -463,5 +430,5 @@ $$
 - Mahoney, M. J. (2001). A discussion of various measures of altitude. *NASA Jet Propulsion Laboratory*.
 - Owens, J. C. (1967). Optical refractive index of air: Dependence on pressure, temperature and composition. *Applied Optics*, 6(1), 51-59.
 - Rueger, J. M. (2002). Refractive index formulae for radio waves. *Proceedings of the FIG XXII International Congress*. https://www.fig.net/resources/proceedings/fig_proceedings/fig_2002/Js28/JS28_rueger.pdf
+- Turner, D. D., et al. (2003). Dry bias and variability in Vaisala RS80-H radiosondes: The ARM experience. *Journal of Atmospheric and Oceanic Technology*, 20(1), 117-132.
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.
-- Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.

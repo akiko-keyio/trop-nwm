@@ -34,7 +34,6 @@ ZTDNWMGenerator(
     horizontal_interpolation_method="linear",
     egm_type="egm96-5",
     tcwv_humidity_correction=True,
-    resample_p=0.05,
     refractive_index_constants="aparicio2026",
     integration_level="pressure",
     resample_h=(None, None, 50),
@@ -54,8 +53,7 @@ ZTDNWMGenerator(
 | `output_mode` | str | `"point"` | 输出形式：`"point"` 输出给定高程处的 ZTD，`"vertical_profile"` 输出 ZTD 垂直剖面（详见 [run()](#run)） |
 | `horizontal_interpolation_method` | str | `"linear"` | 水平插值方法，传递给 `scipy.interpolate.RegularGridInterpolator` |
 | `egm_type` | str | `"egm96-5"` | 大地水准面模型：`"egm96-5"` 或 `"egm2008-1"` |
-| `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正气压层之间的比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
-| `resample_p` | float | `0.05` | 修正比湿时，在气压层之间插入新层的最大 $\ln p$ 间隔，0.05 约合高度 400 m（详见[比湿修正](#比湿修正)） |
+| `tcwv_humidity_correction` | bool | `True` | 是否用 `tcwv` 修正比湿（详见[比湿修正](#比湿修正)）。缺少单层数据时不修正 |
 | `refractive_index_constants` | str / tuple | `"aparicio2026"` | 折射率公式：`"aparicio2026"`、`"rueger2002"` 或自定义常数 `(k1, k2, k3)`（详见[大气折射率](#大气折射率)） |
 | `integration_level` | str | `"pressure"` | 数值积分所用的垂直层：`"pressure"` 为气压层，`"height"` 为等间距高度层（详见[数值积分与边界条件](#数值积分与边界条件)） |
 | `resample_h` | tuple | `(None, None, 50)` | 设置 `integration_level="height"` 时使用的高度网格，依次为最低高度、最高高度和间隔（m）。最低或最高高度为 `None` 时由数据自动确定（详见[气象参数垂直插值和外推](#气象参数垂直插值和外推)） |
@@ -103,7 +101,7 @@ ZTDNWMGenerator(
 | 1 | 水平插值：将气压层数据插值到站点经纬度 | `horizontal_interpolation_method="linear"` |
 | 2 | [高程系统转换](#高程系统转换)：将位势转换为椭球高 | `egm_type="egm96-5"` |
 | 3 | [水汽压计算](#水汽压计算) | - |
-| 4 | [比湿修正](#比湿修正)：用整层水汽总量修正气压层之间的比湿 | `tcwv_humidity_correction=True` |
+| 4 | [比湿修正](#比湿修正)：用整层水汽总量修正比湿 | `tcwv_humidity_correction=True` |
 | 5 | [气象参数垂直插值和外推](#气象参数垂直插值和外推)：重采样到等间距椭球高 | `resample_h=(None, None, 50)`，仅用于 `integration_level="height"` |
 | 6 | [大气折射率](#大气折射率) | `refractive_index_constants="aparicio2026"` |
 | 7 | [数值积分与边界条件](#数值积分与边界条件)：由折射率计算各层 ZTD | `integration_level="pressure"` |
@@ -174,52 +172,22 @@ $$
 
 由模式层数据计算 ZTD 精度最高，但模式层数据量大，公开产品大多只提供由模式层插值得到的气压层数据：ERA5 为 37 层，GFS 为 33 层，HRES 和 ENS 仅 14 层。层数较少时，气压层数据不能准确反映比湿的垂直变化，湿延迟的误差随之增大。
 
-`tcwv` 由模式对全部模式层的比湿积分得到，不受气压层数影响。湿延迟与水汽总量近似成正比（Bevis et al., 1994），因此以 `tcwv` 为约束，修正气压层之间的比湿。
+`tcwv` 由模式对全部模式层的比湿积分得到，不受气压层数影响。湿延迟与水汽总量近似成正比（Bevis et al., 1994），因此用 `tcwv` 修正气压层的比湿。
 
-设置 `tcwv_humidity_correction=True`（默认）且提供 `sp` 和 `tcwv` 时执行此步骤。
-
-**第一步**：在气压层之间插入新层，用于表示两层之间的比湿。新层的 $\ln p$ 间隔不超过 `resample_p`（默认 0.05，约 400 m），其 $T$ 和 $\ln q$ 随 $\ln p$ 线性插值，得到比湿初值 $q_b$。
-
-**第二步**：调整新层的比湿，使水汽总量等于 `tcwv`。原始气压层的比湿由模式给出，保持不变。调整后的比湿为：
+设置 `tcwv_humidity_correction=True`（默认）且提供 `sp` 和 `tcwv` 时执行比湿修正：将各气压层的比湿 $q$ 乘以同一系数，使水汽总量等于 `tcwv`（Turner et al., 2003）：
 
 $$
-q = q_b \exp(\lambda \phi)
+q' = q \cdot \frac{\text{tcwv}}{\text{PWV}}, \quad \text{PWV} = \frac{1}{g_0} \int_0^{p_s} q \thinspace dp
 $$
 
-指数形式保证比湿为正。 $\phi$ 决定调整量在各高度的分配，系数 $\lambda$ 决定调整的大小。
-
-$\lambda$ 由水汽总量的定义求出，其中 $p_s$ 为地面气压 `sp`：
-
-$$
-\frac{1}{g_0} \int_0^{p_s} q \thinspace dp = \text{tcwv}
-$$
-
-仅由水汽总量不能唯一确定 $\phi$。这里采用约束变分法（Zhang and Lin, 1997），在满足水汽总量的各种调整中，取随高度变化最平缓的一种，以免引入数据中没有的垂直结构。由此得到 $\phi$ 的方程（一阶近似），其边界条件为 $\phi$ 在原始气压层上等于 0：
-
-$$
-\frac{d^2 \phi}{dx^2} = -\frac{q_b \thinspace p}{g_0}, \quad x = \ln p
-$$
-
-调整后的比湿不超过饱和比湿。饱和比湿由饱和水汽压 $e_{sat}$（hPa）计算（Buck, 1981）：
-
-$$
-e_{sat} = 6.1121 \exp\left(17.502 \thinspace \frac{T - 273.16}{T - 32.19}\right)
-$$
-
-地面以下的层不计入水汽总量，不作调整。
-
-**第三步**：计算新层的高度。新层没有位势数据，其高度由静力平衡方程计算，原始气压层的高度不变。
-
-下图为 14 个气压层的实例（ERA5，波兰 Józefosław，2026-07-03 00 UTC）。修正前水汽总量偏小 1.6 kg/m^2，ZTD 偏小 10.2 mm；修正后 ZTD 误差为 0.2 mm。
-
-![比湿修正](images/humidity_correction.png)
+其中 $q'$ 为修正后的比湿，PWV 为由气压层比湿积分得到的水汽总量， $p_s$ 为地面气压 `sp`。
 
 下表以 ERA5 模式层数据计算的 ZTD 为参考，给出欧洲约 3000 站 2026 年 7 月 7 个时次的均方根误差。参考值由 137 个模式层的温度、比湿和位势逐层积分得到，各层气压由地面气压和静力平衡方程计算。14 层取自 ERA5 的 37 个气压层，与 HRES 和 ENS 的气压层相同。
 
 | 气压层数 | 修正前 | 修正后 |
 |------|------|------|
 | 14 | 5.6 mm | 1.1 mm |
-| 37 | 1.3 mm | 1.0 mm |
+| 37 | 1.2 mm | 0.8 mm |
 
 ### 气象参数垂直插值和外推
 
@@ -389,10 +357,10 @@ $$
 \text{ZTD} = 10^{-6} \int_{p_{top}}^{p} \frac{N_h + N_w}{\rho_m \thinspace g} \thinspace dp + \text{ZTD}_{top}
 $$
 
-该积分以气压层为节点逐层计算。由于 $N_h$ 与 $\rho_m$ 成正比，静力学分量的被积函数 $f$ 随高度变化很小，层间距较大时仍能准确积分。设 $f$ 在层内随 $\ln p$ 线性变化，则第 $i$ 层与第 $i+1$ 层之间的静力学延迟为：
+该积分以气压层为节点逐层计算。由于 $N_h$ 与 $\rho_m$ 成正比，静力学分量的被积函数 $f$ 只随重力 $g$ 缓慢变化，第 $i$ 层与第 $i+1$ 层之间采用梯形积分：
 
 $$
-\Delta \text{ZHD} = f_{i+1} \thinspace p_{i+1} - f_i \thinspace p_i - \frac{f_{i+1} - f_i}{\ln (p_{i+1} / p_i)} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
+\Delta \text{ZHD}_i = \frac{f_i + f_{i+1}}{2} (p_{i+1} - p_i), \quad f = \frac{10^{-6} N_h}{\rho_m \thinspace g}
 $$
 
 水汽随高度近似按指数递减，因此设湿分量 $y$ 在层内随 $\ln p$ 按指数变化，湿延迟为：
@@ -429,10 +397,10 @@ $$
 
 设 $h_i$ 和 $h_{i+1}$ 为包围站点的相邻高度层， $w = (h_{site} - h_i) / (h_{i+1} - h_i)$。
 
-采用三次 Hermite 插值，两端的导数为 $-10^{-6} N$：
+ZTD 随高度近似按指数变化，采用对数线性插值：
 
 $$
-\text{ZTD}(h_{site}) = (1 + 2w)(1 - w)^2 \text{ZTD}_i + w^2 (3 - 2w) \text{ZTD}_{i+1} - 10^{-6} (h_{i+1} - h_i) \left[ w (1 - w)^2 N_i - w^2 (1 - w) N_{i+1} \right]
+\text{ZTD}(h_{site}) = \exp\left[ (1 - w) \ln \text{ZTD}_i + w \ln \text{ZTD}_{i+1} \right]
 $$
 
 **外推**（站点低于最低高度层， $h_{site} < h_{bottom}$）：
@@ -454,7 +422,6 @@ $$
 
 - Aparicio, J. M. (2026). An update to the expression of atmospheric refractivity for GNSS signals. *Atmospheric Measurement Techniques*, 19, 5135-5155. https://doi.org/10.5194/amt-19-5135-2026
 - Bevis, M., et al. (1994). GPS meteorology: Mapping zenith wet delays onto precipitable water. *Journal of Applied Meteorology*, 33(3), 379-386.
-- Buck, A. L. (1981). New equations for computing vapor pressure and enhancement factor. *Journal of Applied Meteorology*, 20, 1527-1532.
 - Davis, J. L., et al. (1985). Geodesy by radio interferometry: Effects of atmospheric modeling errors on estimates of baseline length. *Radio Science*, 20(6), 1593-1607. https://doi.org/10.1029/RS020i006p01593
 - ECMWF (2021). *IFS documentation CY47R3 -- Part IV: Physical processes*. Chapter 12.
 - Healy, S. (2009). *Refractivity coefficients used in the assimilation of GPS radio occultation measurements*. GRAS SAF Report 09. https://rom-saf.eumetsat.int/general-documents/gsr/gsr_09.pdf
@@ -462,5 +429,5 @@ $$
 - Mahoney, M. J. (2001). A discussion of various measures of altitude. *NASA Jet Propulsion Laboratory*.
 - Owens, J. C. (1967). Optical refractive index of air: Dependence on pressure, temperature and composition. *Applied Optics*, 6(1), 51-59.
 - Rueger, J. M. (2002). Refractive index formulae for radio waves. *Proceedings of the FIG XXII International Congress*. https://www.fig.net/resources/proceedings/fig_proceedings/fig_2002/Js28/JS28_rueger.pdf
+- Turner, D. D., et al. (2003). Dry bias and variability in Vaisala RS80-H radiosondes: The ARM experience. *Journal of Atmospheric and Oceanic Technology*, 20(1), 117-132.
 - World Meteorological Organization. (2024). *Guide to Instruments and Methods of Observation: Volume I -- Measurement of Meteorological Variables* (WMO-No. 8, 2024 ed.). Geneva, Switzerland: WMO.
-- Zhang, M. H., & Lin, J. L. (1997). Constrained variational analysis of sounding data based on column-integrated budgets of mass, heat, moisture, and momentum: Approach and application to ARM measurements. *Journal of the Atmospheric Sciences*, 54(11), 1503-1524.

@@ -137,16 +137,6 @@ def vapor_pressure_to_specific_humidity(e, p):
     return epsilon * e / (p - (1 - epsilon) * e)
 
 
-def saturation_specific_humidity(t, p):
-    """Saturation specific humidity (kg/kg) over liquid water, for t in K and p in hPa.
-
-    Saturation vapor pressure follows the IFS formulation (Buck, 1981).
-    """
-    e_sat = 6.1121 * np.exp(17.502 * (t - 273.16) / (t - 32.19))  # hPa
-    e_sat = np.minimum(e_sat, 0.99 * p)
-    return vapor_pressure_to_specific_humidity(e_sat, p)
-
-
 # ============================================================================
 # Integration Functions
 # ============================================================================
@@ -357,7 +347,6 @@ class ZTDNWMGenerator:
         horizontal_interpolation_method: str = "linear",
         egm_type: str = "egm96-5",
         tcwv_humidity_correction: bool = True,
-        resample_p: float = 0.05,
         refractive_index_constants: tuple[float, float, float] | str = _APARICIO2026,
         integration_level: Literal["pressure", "height"] = "pressure",
         resample_h: tuple = (None, None, 50),
@@ -391,11 +380,8 @@ class ZTDNWMGenerator:
             Geoid model for orthometric to ellipsoidal height conversion.
             Options: "egm96-5", "egm2008-1".
         tcwv_humidity_correction : bool, default True
-            Correct the humidity between the pressure levels with sp and tcwv. No correction
-            is made if the data do not contain both variables.
-        resample_p : float, default 0.05
-            Maximum spacing in ln(p) of the levels inserted between the pressure levels to
-            correct the humidity. 0.05 is about 400 m.
+            Scale the specific humidity of each profile so that its column equals tcwv. No
+            correction is made if the data do not contain both sp and tcwv.
         refractive_index_constants : tuple or str, default "aparicio2026"
             Refractivity formula: "aparicio2026" (density formulation of Aparicio, 2026),
             "rueger2002" (Rüeger, 2002, corrected for the compressibility of dry air),
@@ -425,8 +411,6 @@ class ZTDNWMGenerator:
             raise ValueError("output_mode must be 'point' or 'vertical_profile'")
         if not isinstance(tcwv_humidity_correction, bool):
             raise ValueError("tcwv_humidity_correction must be True or False")
-        if not isinstance(resample_p, (int, float)) or not 0 < resample_p < np.inf:
-            raise ValueError("resample_p must be a positive number")
         if len(resample_h) != 3 or not resample_h[2] or resample_h[2] <= 0:
             raise ValueError("resample_h must be (h_min, h_max, interval) with interval > 0")
         if n_jobs != -1 and n_jobs < 1:
@@ -443,7 +427,6 @@ class ZTDNWMGenerator:
         self.horizontal_interpolation_method = horizontal_interpolation_method
         self.egm_type = egm_type
         self.tcwv_humidity_correction = tcwv_humidity_correction
-        self.resample_p = resample_p
         self.refractive_index_constants = refractive_index_constants
         self.integration_level = integration_level
         self.vertical_dimension = _VERTICAL_DIMENSIONS[integration_level]
@@ -479,6 +462,8 @@ class ZTDNWMGenerator:
 
         self.ds = self._standardize_dimensions(self.ds)
         if "pressure_level" in self.ds.dims:
+            if (self.ds.pressure_level <= 0).any():
+                self.ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
             self.ds["p"] = self.ds.pressure_level
         if self.nwm_single_level_path is not None:
             self._read_single_level_file()
@@ -769,129 +754,34 @@ class ZTDNWMGenerator:
         """Compute water vapor pressure (e) from specific humidity (q) and pressure (p)."""
         self.ds["e"] = specific_humidity_to_vapor_pressure(self.ds.q, self.ds.p)
 
-    def correct_humidity_between_levels(self) -> None:
-        """Insert levels between the pressure levels and match total column water vapor.
+    def correct_humidity(self) -> None:
+        """Scale the specific humidity so that its column equals tcwv.
 
-        T and ln(q) are linear in ln(p). Heights of the inserted levels follow the
-        hydrostatic equation, scaled to the original layer thickness, so all values
-        at the original levels are kept. Humidity at the inserted levels is adjusted
-        so that the column equals tcwv.
+        q' = q tcwv / PWV, with PWV = (1/g₀) ∫ q dp from the top level to the surface
+        pressure. q p is exponential in ln(p) between levels, as in the wet part of the
+        pressure integration.
         """
         dims = ("number", "time", "site_index", "pressure_level")
-        ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
-        ds = ds.sortby("pressure_level")
-        p_src = ds.pressure_level.values.astype(float)
-        t_src, q_src, h_src = (ds[v].transpose(*dims).values for v in ("t", "q", "h"))
+        ds = self.ds.sortby("pressure_level")
+        p = ds.pressure_level.values.astype(float)  # hPa
+        q = np.maximum(ds.q.transpose(*dims).values, 1e-9)
+        p_s = ds.sp.transpose(*dims[:-1]).values[..., np.newaxis] / 100.0  # hPa
 
-        # Node positions: layer index k and fraction w within the layer, in ln(p)
-        x_src = np.log(p_src)
-        n_sub = np.ceil(np.diff(x_src) / self.resample_p - 1e-9).astype(int)
-        k = np.append(np.repeat(np.arange(len(n_sub)), n_sub), len(n_sub) - 1)
-        w = np.append(np.concatenate([np.arange(n) / n for n in n_sub]), 1.0)
-        x = x_src[k] + w * (x_src[k + 1] - x_src[k])
-        p = np.exp(x)
-
-        t = t_src[..., k] * (1 - w) + t_src[..., k + 1] * w
-        log_q = np.log(np.maximum(q_src, 1e-9))
-        q = np.exp(log_q[..., k] * (1 - w) + log_q[..., k + 1] * w)
-
-        node = np.append(0, np.cumsum(n_sub))  # position of the original levels
-        sp, tcwv = (ds[v].transpose(*dims[:-1]).values for v in ("sp", "tcwv"))
-        q, residual = self._match_column_water_vapor(p, t, q, node, sp / 100.0, tcwv)
-        # Tolerance in kg/m², only used for the warning
-        self._unmatched.append(np.mean(np.abs(residual) > 0.5 + 0.05 * tcwv))
-
-        # Hydrostatic thickness, integrated downward from the top level
-        tv = t * (1 + (_RV / _RD - 1) * q)
-        depth = np.zeros_like(tv)
-        depth[..., 1:] = np.cumsum(0.5 * (tv[..., 1:] + tv[..., :-1]) * np.diff(x), -1)
-        d_src = depth[..., node]
-        frac = (depth - d_src[..., k]) / (d_src[..., k + 1] - d_src[..., k])
-        h = h_src[..., k] + frac * (h_src[..., k + 1] - h_src[..., k])
-
-        keep = [v for v in ds.data_vars if "pressure_level" not in ds[v].dims]
-        ds_new = ds[keep].drop_vars("pressure_level", errors="ignore")
-        ds_new = ds_new.assign_coords(pressure_level=p)
-        ds_new["p"] = ds_new.pressure_level
-        ds_new["t"], ds_new["q"], ds_new["h"] = (dims, t), (dims, q), (dims, h)
-        ds_new["e"] = (dims, specific_humidity_to_vapor_pressure(q, p))
-        self.ds = ds_new
-
-    @staticmethod
-    def _match_column_water_vapor(
-        p, t, q, node, p_s, tcwv
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Adjust humidity between the original levels so that the column equals tcwv.
-
-        With x = ln(p) and δ(x) = ln(q'/q), the adjustment minimizes ∫ (dδ/dx)² dx
-        subject to
-            δ = 0 at the original levels, and
-            (1/g₀) ∫ q' dp = tcwv above the surface pressure p_s.
-        The Euler-Lagrange equation is δ'' = -λ q p / g₀ above the surface and δ'' = 0
-        below it, so that layers below the surface are not adjusted.
-
-        Parameters
-        ----------
-        p : np.ndarray
-            Pressure (hPa), ascending, size n.
-        t, q : np.ndarray
-            Temperature (K) and specific humidity (kg/kg), last axis of size n.
-        node : np.ndarray
-            Positions of the original levels in p.
-        p_s, tcwv : np.ndarray
-            Surface pressure (hPa) and total column water vapor (kg/m²).
-
-        Returns
-        -------
-        q_new : np.ndarray
-            Adjusted specific humidity (kg/kg).
-        residual : np.ndarray
-            tcwv minus the column of q_new (kg/m²), nonzero only where saturation or
-            the original levels do not allow a match.
-        """
         x = np.log(p)
-        dx = np.diff(x)
-        p_s = p_s[..., np.newaxis]
-        above = np.clip((np.log(p_s) - x[:-1]) / dx, 0, 1)  # part of layer above surface
+        above = np.clip((np.log(p_s) - x[:-1]) / np.diff(x), 0, 1)  # part of layer above surface
+        pwv = integrate_exponential_layers(q * p, np.diff(x), above).sum(axis=-1)
         # Constant q between the lowest level and a surface below it
-        extra = np.maximum(p_s[..., 0] - p[-1], 0) * 100.0 / _G0
+        pwv += q[..., -1] * np.maximum(p_s[..., 0] - p[-1], 0)
+        pwv *= 100.0 / _G0  # kg/m²
 
-        def layers(f):
-            """Integral of f dp / g₀ in each layer above the surface (kg/m²)."""
-            return integrate_exponential_layers(f * p * 100.0 / _G0, dx, above)
-
-        # Solve φ'' = -q p / g₀ with φ = 0 at the original levels
-        zero = np.zeros_like(q[..., :1])
-        slope = np.concatenate([zero, np.cumsum(layers(q), axis=-1)], axis=-1)
-        value = np.concatenate(
-            [zero, np.cumsum(0.5 * (slope[..., 1:] + slope[..., :-1]) * dx, axis=-1)], axis=-1
-        )
-        k = np.clip(np.searchsorted(node, np.arange(len(p)), side="right") - 1, 0, len(node) - 2)
-        i, j = node[k], node[k + 1]
-        s = (x - x[i]) / (x[j] - x[i])
-        phi = value[..., i] + s * (value[..., j] - value[..., i]) - value
-        phi = np.maximum(phi, 0) / np.maximum(phi.max(axis=-1, keepdims=True), 1e-30)
-
-        # δ = λ φ, with λ from Newton's method. Water vapor cannot exceed saturation.
-        q_max = np.maximum(saturation_specific_humidity(t, p), q)
-        lam = np.zeros(tcwv.shape)
-
-        def adjusted(lam):
-            q_new = np.minimum(q * np.exp(lam[..., np.newaxis] * phi), q_max)
-            return q_new, tcwv - layers(q_new).sum(-1) - q_new[..., -1] * extra
-
-        q_new, residual = adjusted(lam)
-        for _ in range(6):
-            # d(column)/dλ, zero at the original levels and where saturated
-            y = q_new * phi * (q_new < q_max) * p * 100.0 / _G0
-            slope = (0.5 * (y[..., 1:] + y[..., :-1]) * dx * above).sum(-1)
-            lam = np.clip(lam + np.clip(residual / np.maximum(slope, 1e-3), -1, 1), -5, 5)
-            q_new, residual = adjusted(lam)
-        return q_new, residual
+        factor = self.ds.tcwv / xr.DataArray(pwv, dims=dims[:-1])
+        self._implausible.append(float(((factor < 0.5) | (factor > 2.0)).mean()))
+        self.ds["q"] = self.ds.q * factor
+        self.ds["e"] = specific_humidity_to_vapor_pressure(self.ds.q, self.ds.p)
 
     def _height_grid(self) -> np.ndarray:
         """Heights given by resample_h, common to all sites."""
-        ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
+        ds = self.ds
         h_min, h_max, interval = self.resample_h
         if h_min is None:
             h_min = float(ds.alt.min() if "alt" in ds else ds.h.min())
@@ -905,8 +795,7 @@ class ZTDNWMGenerator:
         T is linear, p and e are exponential in height. Values below the lowest level
         are extrapolated with extrapolate_met_parameters.
         """
-        ds = self.ds.sel(pressure_level=self.ds.pressure_level > 0)
-        ds = ds.sortby("pressure_level", ascending=False)  # ascending height
+        ds = self.ds.sortby("pressure_level", ascending=False)  # ascending height
         dims = ("number", "time", "site_index", "pressure_level")
         h_src, t_src, e_src = (ds[v].transpose(*dims).values for v in ("h", "t", "e"))
         p_src = ds.pressure_level.values.astype(float)
@@ -981,7 +870,7 @@ class ZTDNWMGenerator:
 
         ds = self.ds
         top = (
-            ds.sel(pressure_level=ds.pressure_level[ds.pressure_level > 0].min())
+            ds.sel(pressure_level=ds.pressure_level.min())
             if self.vertical_dimension == "pressure_level"
             else ds.sel(h=ds.h.max())
         )
@@ -1037,14 +926,13 @@ class ZTDNWMGenerator:
         h_ortho = h - ds.geoid.values[:, np.newaxis]
         rho_g = rho * normal_gravity(ds.lat.values[:, np.newaxis], h_ortho)
 
-        # Hydrostatic: n_h / (ρ g) varies with g only, linear in height and thus in ln(p)
+        # Hydrostatic: n_h / (ρ g) varies with g only, trapezoidal rule
         f_h = 1e-6 * n_h / rho_g * 100.0  # m/hPa
-        d_ln_p = np.diff(np.log(p))
-        layer_h = np.diff(f_h * p) - np.diff(f_h) / d_ln_p * np.diff(p)
+        layer_h = 0.5 * (f_h[..., 1:] + f_h[..., :-1]) * np.diff(p)
 
         # Wet: exponential in ln(p)
         f_w = np.maximum(1e-6 * n_w / rho_g * 100.0 * p, 1e-15)
-        layer_w = integrate_exponential_layers(f_w, d_ln_p)
+        layer_w = integrate_exponential_layers(f_w, np.diff(np.log(p)))
 
         for zxd, layer in [("zhd", layer_h), ("zwd", layer_w)]:
             val = np.zeros_like(rho_g)
@@ -1058,14 +946,12 @@ class ZTDNWMGenerator:
     def vertical_interpolate_to_site(self) -> xr.Dataset:
         """Interpolate ZTD to the station altitudes, or extrapolate below the lowest level.
 
-        Between levels, a cubic Hermite polynomial matches ZTD and its derivative
-        dZTD/dh = -1e-6 N at both levels.
+        Between levels, ln(ZTD) is linear in height.
         """
         ds = self.ds
         dims = ("number", "time", "site_index", self.vertical_dimension)
-        h, ztd, n, p, t, e = (
-            ds[v].broadcast_like(ds.n).transpose(*dims).values
-            for v in ("h", "ztd", "n", "p", "t", "e")
+        h, ztd, p, t, e = (
+            ds[v].broadcast_like(ds.t).transpose(*dims).values for v in ("h", "ztd", "p", "t", "e")
         )
         alt = np.broadcast_to(ds.alt.values, h.shape[:-1])
 
@@ -1075,13 +961,8 @@ class ZTDNWMGenerator:
         def at(values, level):
             return np.take_along_axis(values, level[..., np.newaxis], axis=-1)[..., 0]
 
-        dh = at(h, low - 1) - at(h, low)
-        w = (alt - at(h, low)) / dh
-        out = (
-            (1 + 2 * w) * (1 - w) ** 2 * at(ztd, low)
-            + w**2 * (3 - 2 * w) * at(ztd, low - 1)
-            - 1e-6 * dh * (w * (1 - w) ** 2 * at(n, low) - w**2 * (1 - w) * at(n, low - 1))
-        )
+        w = (alt - at(h, low)) / (at(h, low - 1) - at(h, low))
+        out = np.exp((1 - w) * np.log(at(ztd, low)) + w * np.log(at(ztd, low - 1)))
 
         below = alt < h[..., -1]
         if below.any():
@@ -1117,12 +998,12 @@ class ZTDNWMGenerator:
         if self.integration_level == "height":
             self._h_grid = self._height_grid()
         self._use_tcwv = self.tcwv_humidity_correction and "sp" in self.ds and "tcwv" in self.ds
-        self._unmatched = []
+        self._implausible = []  # share of profiles with an implausible factor, for each block
 
     def _integrate_profiles(self) -> None:
         """Compute ZTD at all levels of the profiles in ``self.ds``."""
         if self._use_tcwv:
-            self.correct_humidity_between_levels()
+            self.correct_humidity()
         if self.integration_level == "height":
             self.resample_to_ellipsoidal()
         self.compute_refractive_index()
@@ -1139,12 +1020,7 @@ class ZTDNWMGenerator:
         block._integrate_profiles()
         if self.output_mode == "point":
             return block.vertical_interpolate_to_site()
-        ds = block.ds[["ztd", "site", "h"]]
-        if self.integration_level == "pressure":
-            # Inserted levels are not part of the output
-            levels = self.ds.pressure_level
-            ds = ds.sel(pressure_level=levels[levels > 0].values, method="nearest")
-        return ds
+        return block.ds[["ztd", "site", "h"]]
 
     @track_step("6/6: Compute ZTD")
     def _compute_blocks(self) -> xr.Dataset:
@@ -1156,10 +1032,11 @@ class ZTDNWMGenerator:
         with ThreadPoolExecutor(self.n_jobs) as executor:
             results = list(executor.map(self._compute_block, blocks))
 
-        if self._unmatched and np.mean(self._unmatched) > 0.01:
+        if self._implausible and np.mean(self._implausible) > 0.01:
             logger.warning(
-                f"tcwv cannot be matched for {np.mean(self._unmatched):.0%} of the profiles, "
-                "check that sp and tcwv belong to the same product, time and grid"
+                "The humidity correction changes the humidity by more than a factor of 2 for "
+                f"{np.mean(self._implausible):.0%} of the profiles, check that sp and tcwv "
+                "belong to the same product, time and grid"
             )
         return results[0] if len(results) == 1 else xr.concat(results, dim="site_index")
 
