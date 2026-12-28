@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0
+
+**Default results change slightly**, by 0.5 mm RMS for ECMWF open data (13 or 14 pressure levels) and 0.1 mm RMS for ERA5 (37 levels). The agreement with GNSS is the same as with 0.2.0.
+
+### Fixed
+
+- With integration over height (`vertical_coordinate="height"` in 0.2.0), the `time` and `number` columns contained 0, 1, 2, … instead of the actual times and ensemble members. ZTD values were not affected.
+- A height grid that reaches above the highest level with data raises an error. Before, meteorological parameters were kept constant above that level, which made ZTD too large.
+
+### Changed
+
+- The humidity correction multiplies the specific humidity at all pressure levels by the same factor, `tcwv` divided by the column computed from the pressure levels. No levels are inserted, and the variational adjustment and the limit at saturation are removed.
+- ZTD is interpolated to the station height with ln(ZTD) linear in height, as in 0.1.0, instead of a cubic Hermite polynomial.
+- The hydrostatic part of the integration over pressure uses the trapezoidal rule.
+- Pressure levels with missing values below the surface (e.g., MERRA-2) are extrapolated from the lowest valid level, with a warning. Before, they raised an error with integration over pressure, and the humidity was not corrected with integration over height.
+- Missing values at other levels raise an error also with integration over height. Before, they were interpolated.
+
+### Parameters
+
+| 0.2.0 | 0.3.0 |
+|-------|-------|
+| `nwm_path` | `nwm_pressure_level_path` |
+| `surface_path` | `nwm_single_level_path` |
+| `interp_to_site=True` (default) | `output_mode="point"` (default) |
+| `interp_to_site=False` | `output_mode="vertical_profile"` |
+| `vertical_coordinate` | `integration_level`, with the same values `"pressure"` (default) and `"height"` |
+
+The old names raise a `TypeError`.
+
 ## 0.2.0
 
 **Default results change.** ZTD is about 3 mm smaller on average for ERA5 (37 levels), and can change by more than 1 cm at individual sites for data with 13 or 14 pressure levels, such as ECMWF open data. Results of 0.1.0 on pressure levels cannot be reproduced with options of this version; install 0.1.0 if they are needed:

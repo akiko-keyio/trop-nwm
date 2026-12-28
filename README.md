@@ -11,7 +11,7 @@ Python framework for computing Zenith Tropospheric Delay (ZTD) from various Nume
 - **Multiple computation modes**
   - Integrate over pressure or over ellipsoidal height
   - Configurable refractivity constants and geoid models
-  - Correct the humidity between pressure levels with total column water vapor, if available
+  - Correct the humidity with total column water vapor, if available
 
 - **Flexible output**
   - Compute ZTD on the native NWM grid or at any given location via physically meaningful interpolation/extrapolation
@@ -50,7 +50,7 @@ location = pd.DataFrame({
 })
 
 zg = ZTDNWMGenerator(
-    nwm_path="era5_pl_native_2023010100.nc",  # NWM file with t (K), z (m2/s2), q (kg/kg)
+    nwm_pressure_level_path="era5_pl_native_2023010100.nc",  # NWM file with t (K), z (m2/s2), q (kg/kg)
     location=location,
 )
 df = zg.run()
@@ -62,10 +62,14 @@ print(df)
 | 2023-01-01 00:00:00 | BJFS | 2312.456 |
 | 2023-01-01 00:00:00 | WUHN | 2398.123 |
 
-Surface pressure (`sp`) and total column water vapor (`tcwv`) improve accuracy, above all for data with few pressure levels (e.g., ECMWF open data). They are used automatically if `nwm_path` contains them. If they are in a separate file:
+Surface pressure (`sp`) and total column water vapor (`tcwv`) improve accuracy, above all for data with few pressure levels (e.g., ECMWF open data). They are used automatically if the pressure-level file contains them. If they are in a separate file:
 
 ```python
-zg = ZTDNWMGenerator(nwm_path="ens_pl.nc", location=location, surface_path="ens_sfc.nc")
+zg = ZTDNWMGenerator(
+    nwm_pressure_level_path="ens_pl.nc",
+    nwm_single_level_path="ens_sfc.nc",
+    location=location,
+)
 ```
 
 For ensemble products (e.g., EDA), the output includes an additional `number` column identifying each ensemble member.

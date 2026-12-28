@@ -17,9 +17,10 @@ from trop_nwm.ztd_nwm import (
     ZTDNWMGenerator,
     calculate_refractivity,
     dry_air_compressibility,
+    extrapolate_met_parameters,
     geopotential_to_orthometric,
     normal_gravity,
-    saturation_specific_humidity,
+    specific_humidity_to_vapor_pressure,
 )
 
 # Levels of ECMWF open data, and a dense set covering the same range
@@ -55,7 +56,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
 
     def write(self, p, moist_layer=0.0, members=2):
-        """Write pressure-level and surface files, return their paths."""
+        """Write pressure-level and single-level files, return their paths."""
         t, q, z, tcwv = moist_column(p, moist_layer)
         shape = (members, 1, len(p), 3, 3)
         coords = {
@@ -84,7 +85,7 @@ class VerticalIntegrationTests(unittest.TestCase):
     def test_pressure_and_height_coordinates_agree_on_dense_levels(self):
         path, _ = self.write(DENSE)
         pressure = self.generator(path).run()
-        height = self.generator(path, vertical_coordinate="height").run()
+        height = self.generator(path, integration_level="height").run()
         np.testing.assert_allclose(pressure.ztd, height.ztd, atol=0.3)
 
     def test_pressure_integration_is_accurate_on_coarse_levels(self):
@@ -104,37 +105,54 @@ class VerticalIntegrationTests(unittest.TestCase):
         reference = self.generator(self.write(DENSE, moist_layer=1.0)[0]).run().ztd
         path, surface = self.write(COARSE, moist_layer=1.0)
         without = self.generator(path).run().ztd
-        with_tcwv = self.generator(path, surface_path=surface).run().ztd
+        with_tcwv = self.generator(path, nwm_single_level_path=surface).run().ztd
         station_a = with_tcwv.index[::4]
         self.assertGreater(np.abs(without - reference)[station_a].max(), 4.0)
         self.assertLess(np.abs(with_tcwv - reference)[station_a].max(), 1.5)
 
-    def test_constraint_keeps_original_levels_and_matches_column(self):
+    def test_humidity_is_scaled_to_match_the_column(self):
         path, surface = self.write(COARSE, moist_layer=1.0)
-        zg = self.generator(path, surface_path=surface)
-        zg.read_met_file()
-        q_before = zg.ds.q.isel(number=0, time=0, lat=0, lon=0).sortby("pressure_level").values
-        zg._prepare_profiles()
-        zg._integrate_profiles()
-        profile = zg.ds.isel(number=0, time=0, site_index=0)
-        kept = profile.q.sel(pressure_level=COARSE, method="nearest").values
-        np.testing.assert_allclose(kept, q_before, rtol=1e-6)
+        q_before = xr.load_dataset(path).q.isel(number=0, time=0, latitude=0, longitude=0).values
+        for sp in (SP, 95000.0, 70000.0):  # below, between and above the lowest levels
+            with self.subTest(sp=sp):
+                ds = xr.load_dataset(surface)
+                ds["sp"] = ds.sp * 0 + sp
+                ds.to_netcdf(Path(self.folder.name) / "sp.nc")
+                zg = self.generator(path, nwm_single_level_path=Path(self.folder.name) / "sp.nc")
+                zg.read_met_file()
+                zg._prepare_profiles()
+                zg.correct_humidity()
+                profile = zg.ds.isel(number=0, time=0, site_index=0)
+                p, q = profile.pressure_level.values, profile.q.values
+                np.testing.assert_allclose(q / q_before, q[0] / q_before[0], rtol=1e-6)
+                np.testing.assert_allclose(
+                    profile.e.values, specific_humidity_to_vapor_pressure(q, p), rtol=1e-12
+                )
+                fine = np.linspace(p[0], sp / 100, 200_000)
+                column = trapezoid(np.exp(np.interp(np.log(fine), np.log(p), np.log(q))), fine)
+                self.assertAlmostEqual(
+                    column * 100 / _G0, float(ds.tcwv.values.ravel()[0]), delta=0.001
+                )
 
-        p = profile.pressure_level.values
-        fine = np.linspace(p[0], SP / 100, 200_000)
-        q = np.exp(np.interp(np.log(fine), np.log(p), np.log(profile.q.values)))
-        column = trapezoid(q, fine) * 100 / _G0
-        self.assertAlmostEqual(column, moist_column(COARSE, 1.0)[3], delta=0.02)
+    def test_implausible_tcwv_gives_a_warning(self):
+        path, surface = self.write(COARSE)
+        ds = xr.load_dataset(surface)
+        ds["tcwv"] = ds.tcwv * 3
+        ds.to_netcdf(Path(self.folder.name) / "wrong.nc")
+        wrong = Path(self.folder.name) / "wrong.nc"
+        with self.assertLogs("trop_nwm", "WARNING") as log:
+            self.generator(path, nwm_single_level_path=wrong).run()
+        self.assertIn("same product", " ".join(log.output))
 
     def test_humidity_is_corrected_only_with_sp_and_tcwv(self):
         for coordinate in ("pressure", "height"):
-            with self.subTest(vertical_coordinate=coordinate):
+            with self.subTest(integration_level=coordinate):
                 path, surface = self.write(COARSE, moist_layer=1.0)
-                options = {"vertical_coordinate": coordinate}
+                options = {"integration_level": coordinate}
                 without = self.generator(path, **options).run().ztd
-                corrected = self.generator(path, surface_path=surface, **options).run().ztd
+                corrected = self.generator(path, nwm_single_level_path=surface, **options).run().ztd
                 off = self.generator(
-                    path, surface_path=surface, tcwv_humidity_correction=False, **options
+                    path, nwm_single_level_path=surface, tcwv_humidity_correction=False, **options
                 ).run().ztd
                 np.testing.assert_array_equal(off, without)
                 self.assertGreater((corrected - without).max(), 3.0)
@@ -143,9 +161,9 @@ class VerticalIntegrationTests(unittest.TestCase):
         path, surface = self.write(COARSE, moist_layer=1.0)
         location = pd.concat([self.location.assign(alt=100.0 * i) for i in range(6)])
         location = location.assign(site=[f"S{i}" for i in range(12)]).reset_index(drop=True)
-        for options in ({}, {"vertical_coordinate": "height"}, {"interp_to_site": False}):
+        for options in ({}, {"integration_level": "height"}, {"output_mode": "vertical_profile"}):
             with self.subTest(**options):
-                arguments = dict(surface_path=surface, progress_mode="simple", **options)
+                arguments = dict(nwm_single_level_path=surface, progress_mode="simple", **options)
                 expected = ZTDNWMGenerator(path, location, n_jobs=1, **arguments).run()
                 with patch("trop_nwm.ztd_nwm._BLOCK_SIZE", 6):
                     actual = ZTDNWMGenerator(path, location, n_jobs=4, **arguments).run()
@@ -183,27 +201,25 @@ class VerticalIntegrationTests(unittest.TestCase):
                     ZTDNWMGenerator(
                         path,
                         self.location.assign(lon=lon),
-                        vertical_coordinate=coordinate,
+                        integration_level=coordinate,
                         progress_mode="simple",
                     ).run()
 
     def test_station_below_the_height_grid_is_extrapolated(self):
         path, _ = self.write(DENSE, members=1)
-        default = self.generator(path, vertical_coordinate="height").run().ztd
+        default = self.generator(path, integration_level="height").run().ztd
         raised = self.generator(
-            path, vertical_coordinate="height", resample_h=(500, None, 50)
+            path, integration_level="height", resample_h=(500, None, 50)
         ).run().ztd
         np.testing.assert_allclose(raised, default, atol=1.0)
-
-    def test_inserted_levels_are_not_in_profile_output(self):
-        path, surface = self.write(COARSE, members=1)
-        df = self.generator(path, surface_path=surface, interp_to_site=False).run()
-        self.assertEqual(len(df), len(self.location) * len(COARSE))
 
     def test_invalid_options(self):
         path, _ = self.write(COARSE)
         for options in (
-            {"vertical_coordinate": "h"},
+            {"integration_level": "h"},
+            {"output_mode": "station"},
+            {"output_mode": "profile"},
+            {"output_mode": False},
             {"tcwv_humidity_correction": "yes"},
             {"resample_h": (None, None, 0)},
             {"n_jobs": 0},
@@ -211,16 +227,70 @@ class VerticalIntegrationTests(unittest.TestCase):
             with self.subTest(**options), self.assertRaises(ValueError):
                 self.generator(path, **options)
         with self.assertRaises(ValueError):  # sp and tcwv are missing
-            self.generator(path, surface_path=path).run()
+            self.generator(path, nwm_single_level_path=path).run()
         with self.assertRaises(TypeError):  # removed in 0.2.0
             self.generator(path, vertical_level="h")
+        for name in ("interp_to_site", "surface_path", "vertical_coordinate"):  # renamed in 0.3.0
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                self.generator(path, **{name: None})
+
+    def test_time_and_number_are_kept(self):
+        path, _ = self.write(COARSE, members=2)
+        ds = xr.load_dataset(path)
+        ds = xr.concat([ds, ds.assign_coords(time=ds.time + np.timedelta64(6, "h"))], "time")
+        ds = ds.assign_coords(number=[7, 9])
+        path = Path(self.folder.name) / "times.nc"
+        ds.to_netcdf(path)
+        for method in ("pressure", "height"):
+            for mode in ("point", "vertical_profile"):
+                for batch in (None, 1):
+                    options = dict(
+                        integration_level=method, output_mode=mode, time_batch_size=batch
+                    )
+                    with self.subTest(**options):
+                        df = self.generator(path, **options).run()
+                        self.assertEqual(sorted(df.number.unique()), [7, 9])
+                        np.testing.assert_array_equal(np.sort(df.time.unique()), ds.time.values)
+
+    def test_height_grid_above_the_data_raises_an_error(self):
+        path, _ = self.write(DENSE, members=1)
+        for mode in ("point", "vertical_profile"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "resample_h"):
+                self.generator(
+                    path,
+                    integration_level="height",
+                    resample_h=(None, 90000, 50),
+                    output_mode=mode,
+                ).run()
+
+    def test_output_mode(self):
+        path, _ = self.write(COARSE, members=1)
+        location = self.location.iloc[:1]
+        profile = ZTDNWMGenerator(
+            path, location, output_mode="vertical_profile", progress_mode="simple"
+        ).run()
+        self.assertEqual(list(profile.columns), ["time", "site", "h", "ztd"])
+        # h is ellipsoidal, like alt: ZTD at the height of a level is the profile value
+        for level in (1, 5):
+            for time, expected in profile.groupby("time"):
+                expected = expected.sort_values("h").iloc[level]
+                at_level = ZTDNWMGenerator(
+                    path, location.assign(alt=expected.h), progress_mode="simple"
+                ).run()
+                self.assertEqual(list(at_level.columns), ["time", "site", "ztd"])
+                actual = at_level.ztd[at_level.time == time].item()
+                self.assertAlmostEqual(actual, expected.ztd, places=6)
+        for options in ({"output_mode": "vertical_profile"}, {"location": None}):
+            arguments = {"location": location, "progress_mode": "simple", **options}
+            with self.subTest(**options), self.assertRaisesRegex(ValueError, "output_mode"):
+                ZTDNWMGenerator(path, **arguments).run(output="matrix")
 
     def test_surface_file_must_cover_the_grid(self):
         path, surface = self.write(COARSE)
         shifted = xr.load_dataset(surface).assign_coords(longitude=[20.0, 20.25, 20.5])
         shifted.to_netcdf(Path(self.folder.name) / "shifted.nc")
         with self.assertRaises(ValueError):
-            self.generator(path, surface_path=Path(self.folder.name) / "shifted.nc").run()
+            self.generator(path, nwm_single_level_path=Path(self.folder.name) / "shifted.nc").run()
 
 
     @unittest.skipUnless(find_spec("cfgrib"), "requires cfgrib")
@@ -247,7 +317,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         self.assertNotIn("tcwv", without_surface.ds)
 
         to_grib(fields, grib, mode="ab")
-        expected = self.generator(path, surface_path=surface).run().ztd
+        expected = self.generator(path, nwm_single_level_path=surface).run().ztd
         actual = self.generator(grib).run().ztd
         np.testing.assert_allclose(actual, expected, atol=0.02)
 
@@ -263,19 +333,81 @@ class VerticalIntegrationTests(unittest.TestCase):
         df = self.generator(Path(self.folder.name) / "steps.nc").run()
         np.testing.assert_array_equal(np.unique(df.time.values), start + steps)
 
-    def test_incomplete_profiles_need_height_coordinate(self):
-        path, _ = self.write(COARSE)
+    def write_masked(self, path, mask, name="masked.nc"):
+        """Copy of path with missing values where mask(ds) is True."""
         ds = xr.load_dataset(path)
-        masked = ds.where(ds.level < 1000)
-        masked.to_netcdf(Path(self.folder.name) / "masked.nc")
-        with self.assertRaises(ValueError):
-            self.generator(Path(self.folder.name) / "masked.nc").run()
-        df = self.generator(
-            Path(self.folder.name) / "masked.nc", vertical_coordinate="height"
-        ).run()
-        reference = self.generator(path, vertical_coordinate="height").run()
-        station_b = df.site == "B"  # above the masked level
-        np.testing.assert_allclose(df.ztd[station_b], reference.ztd[station_b], atol=1e-6)
+        ds.where(~mask(ds)).to_netcdf(Path(self.folder.name) / name)
+        return Path(self.folder.name) / name
+
+    def test_missing_levels_below_the_surface_are_extrapolated(self):
+        path, surface = self.write(COARSE, moist_layer=1.0)
+        # 1000 hPa everywhere, 925 and 850 hPa only at the northern grid points
+        masked = self.write_masked(
+            path, lambda ds: (ds.level > 925) | ((ds.level > 800) & (ds.latitude > 50.4))
+        )
+        for level in ("pressure", "height"):
+            for tcwv in (True, False):
+                options = dict(
+                    integration_level=level,
+                    nwm_single_level_path=surface,
+                    tcwv_humidity_correction=tcwv,
+                )
+                with self.subTest(**options):
+                    reference = self.generator(path, **options).run()
+                    with self.assertLogs("trop_nwm", "WARNING") as log:
+                        actual = self.generator(masked, **options).run()
+                    self.assertIn("below the surface", " ".join(log.output))
+                    self.assertFalse(actual.ztd.isna().any())
+                    np.testing.assert_allclose(actual.ztd, reference.ztd, atol=25)
+
+    def test_filled_levels_follow_the_extrapolation_formulas(self):
+        path, _ = self.write(COARSE, members=1)
+        zg = self.generator(self.write_masked(path, lambda ds: ds.level > 800))
+        zg.read_met_file()
+        original = xr.load_dataset(path).isel(number=0, time=0, latitude=0, longitude=0)
+        column = zg.ds.isel(number=0, time=0, lat=0, lon=0)
+        for v in ("t", "q", "z"):  # valid levels are not changed
+            np.testing.assert_array_equal(
+                column[v].sel(pressure_level=COARSE[COARSE < 800]),
+                original[v].sel(level=COARSE[COARSE < 800]),
+            )
+        low = column.sel(pressure_level=700.0)
+        e_low = specific_humidity_to_vapor_pressure(low.q.item(), 700.0)
+        for p in (850.0, 925.0, 1000.0):
+            level = column.sel(pressure_level=p)
+            p_h, t_h, e_h = extrapolate_met_parameters(
+                700.0, low.t.item(), e_low, low.z.item() / _G0, level.z.item() / _G0
+            )
+            self.assertAlmostEqual(p_h, p, places=8)
+            self.assertAlmostEqual(t_h, level.t.item(), places=8)
+            e = specific_humidity_to_vapor_pressure(level.q.item(), p)
+            self.assertAlmostEqual(e, e_h, places=10)
+
+    def test_station_above_the_missing_levels_is_not_affected(self):
+        path, _ = self.write(COARSE)
+        masked = self.write_masked(path, lambda ds: ds.level > 925)
+        for level in ("pressure", "height"):
+            with self.subTest(level=level):
+                reference = self.generator(path, integration_level=level).run()
+                actual = self.generator(masked, integration_level=level).run()
+                b = actual.site == "B"  # 1500 m, above the 925 hPa level
+                np.testing.assert_allclose(actual.ztd[b], reference.ztd[b], atol=1e-6)
+
+    def test_missing_values_above_the_surface_raise_an_error(self):
+        path, surface = self.write(COARSE)
+        masks = {
+            "top": lambda ds: ds.level < 20,
+            "middle": lambda ds: ds.level == 500,
+            "middle and bottom": lambda ds: (ds.level == 500) | (ds.level == 1000),
+            "all": lambda ds: ds.level > 0,
+        }
+        for name, mask in masks.items():
+            masked = self.write_masked(path, mask, f"{name}.nc")
+            for level in ("pressure", "height"):
+                with self.subTest(name=name, level=level), self.assertRaises(ValueError):
+                    self.generator(
+                        masked, integration_level=level, nwm_single_level_path=surface
+                    ).run()
 
     def test_surface_variables_in_wrong_units_raise_an_error(self):
         path, surface = self.write(COARSE)
@@ -283,7 +415,7 @@ class VerticalIntegrationTests(unittest.TestCase):
         ds["sp"] = ds["sp"] / 100
         ds.to_netcdf(Path(self.folder.name) / "hpa.nc")
         with self.assertRaises(ValueError):
-            self.generator(path, surface_path=Path(self.folder.name) / "hpa.nc").run()
+            self.generator(path, nwm_single_level_path=Path(self.folder.name) / "hpa.nc").run()
 
 
 class AnalyticAtmosphereTests(unittest.TestCase):
@@ -332,59 +464,10 @@ class AnalyticAtmosphereTests(unittest.TestCase):
             self.assertAlmostEqual(result[i] * 1000, expected * 1000, delta=atol)
 
     def test_dry_isothermal_atmosphere(self):
-        self.check(q_surface=0.0, atol=0.01)
+        self.check(q_surface=0.0, atol=0.1)
 
     def test_moist_isothermal_atmosphere(self):
-        self.check(q_surface=0.001, atol=0.01)
-
-
-class ColumnWaterVaporTests(unittest.TestCase):
-    """Properties of the humidity adjustment that follow from its definition."""
-
-    def setUp(self):
-        self.p = np.geomspace(100.0, 1000.0, 91)
-        self.node = np.arange(0, 91, 15)
-        self.t = 285.0 * (self.p / 1000.0) ** 0.19
-        self.q = 0.006 * (self.p / 1000.0) ** 3
-
-    def adjust(self, factor, p_s=1000.0, t=None):
-        fine = np.geomspace(100.0, min(p_s, 1000.0), 100_000)
-        q = np.exp(np.interp(np.log(fine), np.log(self.p), np.log(self.q)))
-        column = trapezoid(q, fine) * 100 / _G0 + max(p_s - 1000.0, 0) * self.q[-1] * 100 / _G0
-        t = self.t if t is None else t
-        return ZTDNWMGenerator._match_column_water_vapor(
-            self.p, t[None], self.q[None], self.node, np.array([p_s]), np.array([column * factor])
-        )
-
-    def test_no_adjustment_if_column_already_matches(self):
-        q_new, _ = self.adjust(1.0)
-        np.testing.assert_allclose(q_new[0], self.q, rtol=1e-4)
-
-    def test_column_matches_and_levels_are_kept(self):
-        for factor in (0.9, 1.1):
-            for p_s in (870.0, 1000.0, 1020.0):
-                with self.subTest(factor=factor, p_s=p_s):
-                    q_new, residual = self.adjust(factor, p_s)
-                    self.assertLess(abs(residual[0]), 1e-3)
-                    np.testing.assert_allclose(q_new[0, self.node], self.q[self.node], rtol=1e-9)
-
-    def test_adjustment_is_parabolic_within_a_layer_of_constant_vapor(self):
-        self.q = 1.0 / self.p  # q p constant
-        q_new, _ = self.adjust(1.001, t=np.full(91, 330.0))
-        delta = np.log(q_new[0] / self.q)[60:76]
-        s = np.linspace(0, 1, 16)
-        np.testing.assert_allclose(delta / delta.max(), s * (1 - s) / (s * (1 - s)).max(), atol=1e-3)
-
-    def test_layers_below_the_surface_are_not_adjusted(self):
-        q_new, _ = self.adjust(1.1, p_s=600.0)
-        below = self.p > self.p[self.node][self.p[self.node] >= 600.0][0]
-        np.testing.assert_allclose(q_new[0, below], self.q[below], rtol=1e-9)
-
-    def test_humidity_does_not_exceed_saturation(self):
-        q_new, residual = self.adjust(3.0)
-        q_max = np.maximum(saturation_specific_humidity(self.t, self.p), self.q)
-        self.assertTrue(np.all(q_new[0] <= q_max * (1 + 1e-12)))
-        self.assertGreater(residual[0], 1.0)
+        self.check(q_surface=0.001, atol=0.1)
 
 
 class RefractivityTests(unittest.TestCase):
